@@ -178,6 +178,8 @@ fn bpe_encode_piece(
     word
 }
 
+const STATIC_CACHE_LIMIT: usize = 32_768;
+
 #[pyclass(module = "laugh_tok")]
 pub struct LaughTokenizer {
     vocab_size: usize,
@@ -185,6 +187,7 @@ pub struct LaughTokenizer {
     merge_ranks: FxHashMap<u32, (u16, usize)>,
     vocab_bytes: Vec<Vec<u8>>,
     special_to_id: FxHashMap<String, u16>,
+    static_cache: FxHashMap<Vec<u8>, Vec<u16>>,
     special_re: Regex,
     pretok_re: Regex,
 }
@@ -239,9 +242,29 @@ impl LaughTokenizer {
             merge_ranks,
             vocab_bytes,
             special_to_id,
+            static_cache: FxHashMap::default(),
             special_re: build_special_regex(),
             pretok_re: build_pretokenize_regex(),
         })
+    }
+
+    fn warm_static_cache(&mut self, top_pretokens: &[Vec<u8>]) {
+        if top_pretokens.is_empty() {
+            return;
+        }
+        let encoded: Vec<(Vec<u8>, Vec<u16>)> = top_pretokens
+            .par_iter()
+            .filter(|b| b.len() >= 2)
+            .map(|piece| {
+                let mut local = FxHashMap::default();
+                let ids = bpe_encode_piece(piece, &self.merge_ranks, &mut local);
+                (piece.clone(), ids)
+            })
+            .collect();
+        self.static_cache = FxHashMap::with_capacity_and_hasher(encoded.len(), Default::default());
+        for (k, v) in encoded {
+            self.static_cache.insert(k, v);
+        }
     }
 
     fn encode_text_with_cache(
@@ -291,12 +314,33 @@ impl LaughTokenizer {
                 out.push(BYTE_OFFSET as u16 + piece_bytes[0] as u16);
                 continue;
             }
+            if let Some(cached) = self.static_cache.get(piece_bytes) {
+                out.extend_from_slice(cached);
+                continue;
+            }
             if let Some(cached) = cache.get(piece_bytes) {
                 out.extend_from_slice(cached);
                 continue;
             }
             let encoded = bpe_encode_piece(piece_bytes, &self.merge_ranks, cache);
             out.extend_from_slice(&encoded);
+        }
+    }
+
+    fn encode_text_u16_le_bytes(
+        &self,
+        text: &str,
+        add_bos: bool,
+        add_eos: bool,
+        cache: &mut FxHashMap<Vec<u8>, Vec<u16>>,
+        scratch: &mut Vec<u16>,
+        out_bytes: &mut Vec<u8>,
+    ) {
+        scratch.clear();
+        self.encode_text_with_cache(text, add_bos, add_eos, cache, scratch);
+        out_bytes.reserve(scratch.len() * 2);
+        for &id in scratch.iter() {
+            out_bytes.extend_from_slice(&id.to_le_bytes());
         }
     }
 }
@@ -334,6 +378,11 @@ impl LaughTokenizer {
     }
 
     #[getter]
+    fn cached_pretokens(&self) -> usize {
+        self.static_cache.len()
+    }
+
+    #[getter]
     fn pattern(&self) -> &'static str {
         PRETOKENIZE_PATTERN
     }
@@ -359,15 +408,31 @@ impl LaughTokenizer {
 
     #[pyo3(signature = (texts, add_bos=false, add_eos=true))]
     fn encode_batch(&self, py: Python<'_>, texts: Vec<String>, add_bos: bool, add_eos: bool) -> Vec<Vec<u16>> {
+        if texts.is_empty() {
+            return Vec::new();
+        }
         py.allow_threads(|| {
-            texts
-                .par_iter()
-                .map_init(FxHashMap::default, |cache, text| {
-                    let mut out = Vec::with_capacity(text.len() / 2 + 4);
-                    self.encode_text_with_cache(text, add_bos, add_eos, cache, &mut out);
-                    out
+            let n_threads = rayon::current_num_threads().max(1);
+            let chunk_size = (texts.len() + n_threads - 1) / n_threads;
+            let chunk_size = chunk_size.clamp(1, 256);
+            let chunks: Vec<Vec<Vec<u16>>> = texts
+                .par_chunks(chunk_size)
+                .map(|chunk| {
+                    let mut cache = FxHashMap::default();
+                    let mut chunk_out = Vec::with_capacity(chunk.len());
+                    for text in chunk {
+                        let mut doc = Vec::with_capacity(text.len() / 2 + 4);
+                        self.encode_text_with_cache(text, add_bos, add_eos, &mut cache, &mut doc);
+                        chunk_out.push(doc);
+                    }
+                    chunk_out
                 })
-                .collect()
+                .collect();
+            let mut result = Vec::with_capacity(texts.len());
+            for mut c in chunks {
+                result.append(&mut c);
+            }
+            result
         })
     }
 
@@ -378,26 +443,45 @@ impl LaughTokenizer {
         texts: Vec<String>,
         add_bos: bool,
         add_eos: bool,
-    ) -> Bound<'py, PyBytes> {
-        let raw_bytes: Vec<u8> = py.allow_threads(|| {
-            let per_doc: Vec<Vec<u16>> = texts
-                .par_iter()
-                .map_init(FxHashMap::default, |cache, text| {
-                    let mut out = Vec::with_capacity(text.len() / 2 + 4);
-                    self.encode_text_with_cache(text, add_bos, add_eos, cache, &mut out);
-                    out
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        if texts.is_empty() {
+            return Ok(PyBytes::new(py, &[]));
+        }
+        let chunks: Vec<Vec<u8>> = py.allow_threads(|| {
+            let n_threads = rayon::current_num_threads().max(1);
+            let chunk_size = (texts.len() + n_threads - 1) / n_threads;
+            let chunk_size = chunk_size.clamp(1, 256);
+            texts
+                .par_chunks(chunk_size)
+                .map(|chunk| {
+                    let mut cache = FxHashMap::default();
+                    let mut scratch = Vec::with_capacity(1024);
+                    let approx_bytes: usize = chunk.iter().map(|s| s.len() + 4).sum();
+                    let mut buf = Vec::with_capacity(approx_bytes);
+                    for text in chunk {
+                        self.encode_text_u16_le_bytes(
+                            text,
+                            add_bos,
+                            add_eos,
+                            &mut cache,
+                            &mut scratch,
+                            &mut buf,
+                        );
+                    }
+                    buf
                 })
-                .collect();
-            let total_tokens: usize = per_doc.iter().map(|v| v.len()).sum();
-            let mut bytes_buf = Vec::with_capacity(total_tokens * 2);
-            for doc in per_doc {
-                for id in doc {
-                    bytes_buf.extend_from_slice(&id.to_le_bytes());
-                }
-            }
-            bytes_buf
+                .collect()
         });
-        PyBytes::new(py, &raw_bytes)
+        let total_len: usize = chunks.iter().map(|c| c.len()).sum();
+        PyBytes::new_with(py, total_len, |dst| {
+            let mut offset = 0usize;
+            for chunk in &chunks {
+                let end = offset + chunk.len();
+                dst[offset..end].copy_from_slice(chunk);
+                offset = end;
+            }
+            Ok(())
+        })
     }
 
     #[pyo3(signature = (ids, skip_special_tokens=false))]
@@ -740,8 +824,16 @@ fn train_from_files(
     }
     let min_freq = min_frequency.max(1) as i64;
 
-    let merges = py.allow_threads(|| -> PyResult<Vec<(u16, u16)>> {
-        let word_counts = count_pretokens_from_files(&paths)?;
+    let (merges, top_pretokens) = py.allow_threads(|| -> PyResult<(Vec<(u16, u16)>, Vec<Vec<u8>>)> {
+        let mut word_counts = count_pretokens_from_files(&paths)?;
+        word_counts.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let top_pretokens: Vec<Vec<u8>> = word_counts
+            .iter()
+            .filter(|(bytes, _)| bytes.len() >= 2)
+            .take(STATIC_CACHE_LIMIT)
+            .map(|(bytes, _)| bytes.clone())
+            .collect();
+
         let mut words: Vec<WordEntry> = word_counts
             .into_iter()
             .filter_map(|(bytes, count)| {
@@ -876,10 +968,12 @@ fn train_from_files(
             }
         }
 
-        Ok(merges)
+        Ok((merges, top_pretokens))
     })?;
 
-    LaughTokenizer::from_merges(vocab_size, merges)
+    let mut tok = LaughTokenizer::from_merges(vocab_size, merges)?;
+    py.allow_threads(|| tok.warm_static_cache(&top_pretokens));
+    Ok(tok)
 }
 
 #[pymodule]

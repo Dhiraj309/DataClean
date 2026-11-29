@@ -124,9 +124,21 @@ def test_hf_tokenizer_json_bit_exact_parity_and_u16_bytes(tmp_path: Path) -> Non
     hf_dir = tmp_path / "tokenizer"
     tok.save_hf_tokenizer(str(hf_dir))
 
+    assert tok.cached_pretokens > 0
     assert (hf_dir / "tokenizer.json").is_file()
     assert (hf_dir / "tokenizer_config.json").is_file()
     assert (hf_dir / "special_tokens_map.json").is_file()
+
+    raw_tok_json = json.loads((hf_dir / "tokenizer.json").read_text(encoding="utf-8"))
+    added = raw_tok_json["added_tokens"]
+    assert len(added) == 16
+    for idx, entry in enumerate(added):
+        assert entry["id"] == idx
+        assert entry["special"] is True
+        assert entry["normalized"] is False
+        assert entry["lstrip"] is False
+        assert entry["rstrip"] is False
+        assert entry["single_word"] is False
 
     tk_tok = Tokenizer.from_file(str(hf_dir / "tokenizer.json"))
     hf_tok = AutoTokenizer.from_pretrained(str(hf_dir), use_fast=True)
@@ -143,6 +155,11 @@ def test_hf_tokenizer_json_bit_exact_parity_and_u16_bytes(tmp_path: Path) -> Non
         "        indented_8 = x ** 2 + y -> z\n\treturn x := 1",
         "<|bos|><|think|>12345 + 67890 == 80235<|/think|><|code|>x <<= 1<|/code|><|endoftext|>",
         "<|user|>Solve: a <= b && c || d<|assistant|>Result: 42 🚀 日本語",
+        "line1\r\n    line2\r\n",
+        "x = 1   \ndef f():\n",
+        "def f( x , y ):\n    return [ 1 , 2 ]",
+        "<|think<|not_special|><|bos|><|think|>2026<|/think|><|endoftext|>",
+        "prefix <|think|> mid <|/think|> <|code|>x = 1<|/code|> suffix",
     ]
     for s in samples:
         rust_ids = tok.encode(s, add_bos=False, add_eos=False)
@@ -155,9 +172,10 @@ def test_hf_tokenizer_json_bit_exact_parity_and_u16_bytes(tmp_path: Path) -> Non
         assert tok.decode(rust_ids, skip_special_tokens=False) == s
         assert hf_tok.decode(hf_ids, skip_special_tokens=False) == s
 
-    # Verify batch + little-endian uint16 bytes output
-    batch_ids = tok.encode_batch(samples, add_bos=False, add_eos=True)
-    raw_u16 = tok.encode_to_u16_bytes(samples, add_bos=False, add_eos=True)
+    # Verify batch + little-endian uint16 bytes output (with larger multi-chunk batch exercising par_chunks)
+    large_batch = samples * 20
+    batch_ids = tok.encode_batch(large_batch, add_bos=False, add_eos=True)
+    raw_u16 = tok.encode_to_u16_bytes(large_batch, add_bos=False, add_eos=True)
     arr = np.frombuffer(raw_u16, dtype="<u2")
     flat_expected = [tid for seq in batch_ids for tid in seq]
     assert arr.tolist() == flat_expected
