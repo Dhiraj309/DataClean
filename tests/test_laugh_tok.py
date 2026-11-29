@@ -320,3 +320,79 @@ def test_ablation_config_and_dual_tokenizer_packing(tmp_path: Path) -> None:
     )
     assert stats["accepted"] == 1
     assert toks_u16[-1] == 0 and int(lens_i32[0]) == toks_u16.size
+
+
+def test_iter_hf_weighted_docs_with_ablation_config(tmp_path: Path, monkeypatch) -> None:
+    import huggingface_hub
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from scripts.pack_ablation_pair import _iter_hf_weighted_docs
+
+    cfg = yaml.safe_load(Path("configs/smol/ablation_tiny_reasoning.yaml").read_text(encoding="utf-8"))
+
+    rows_by_source = {
+        "fineweb_edu": [
+            {
+                "text": f"FineWeb sample {i}: " + ("lecture on linear algebra and singular value decomposition. " * 120),
+                "id": f"fw-{i}",
+                "url": f"https://edu.example/{i}",
+                "language": "en",
+                "language_score": 0.99,
+                "token_count": 1200,
+                "score": 4.5,
+                "int_score": 4,
+                "dataset": "fineweb-edu",
+            }
+            for i in range(2)
+        ],
+        "cosmopedia_v2": [
+            {
+                "text": f"Cosmopedia sample {i}: " + ("synthetic textbook chapter explaining dynamic programming and graphs. " * 120),
+                "token_length": 1100,
+                "seed_data": "openstax",
+            }
+            for i in range(2)
+        ],
+        "starcoder_python": [
+            {
+                "content": f"# starcoder sample {i}\n" + ("def quicksort(arr):\n    if len(arr) <= 1:\n        return arr\n    return arr\n\n") * 20,
+                "id": f"sc-{i}",
+                "max_stars_repo_name": "org/algo",
+            }
+            for i in range(2)
+        ],
+        "finemath": [
+            {
+                "text": f"FineMath sample {i}: " + ("proof of the Cauchy-Schwarz inequality over real inner product spaces. " * 120),
+                "url": f"https://math.example/{i}",
+                "language": "en",
+                "language_score": 0.99,
+                "token_count": 900,
+                "score": 4.8,
+                "int_score": 5,
+            }
+            for i in range(2)
+        ],
+    }
+
+    expected_docs: list[str] = []
+    for src in cfg["sources"]:
+        name = src["name"]
+        rows = rows_by_source[name]
+        for row in rows:
+            expected_docs.append(row.get("text") or row["content"])
+        pq_path = tmp_path / f"{name}.parquet"
+        pq.write_table(pa.Table.from_pylist(rows), pq_path)
+        src["local_files"] = [str(pq_path)]
+
+    class DummyHF:
+        def __init__(self, *args, **kwargs):
+            pass
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", DummyHF)
+    monkeypatch.setattr(huggingface_hub, "HfFileSystem", DummyHF)
+
+    yielded = list(_iter_hf_weighted_docs(cfg, seed=42, prefetch_dir=tmp_path / "prefetch"))
+    assert len(yielded) == len(expected_docs) == 8
+    assert sorted(yielded) == sorted(expected_docs)
+
