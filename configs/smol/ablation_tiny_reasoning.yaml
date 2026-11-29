@@ -1,0 +1,129 @@
+name: ablation_tiny_reasoning
+seed: 4242
+
+tokenizer_train:
+  vocab_size: 8192
+  min_frequency: 2
+  target_bytes: 268435456  # 256 MiB clean reasoning-dense corpus slice
+
+eval:
+  text_file: "heldout_val.txt"
+  target_bytes: 10485760   # 10 MiB (~2.5M-3.0M tokens) disjoint held-out UTF-8 slice
+
+train:
+  target_tokens_8k: 500000000
+  shard_size_tokens: 500000000
+  max_doc_tokens: 8192
+  hard_doc_limit: 65536
+  tokenizers:
+    laugh_tok_8k:
+      name: "laugh-tok-8k"
+      vocab_size: 8192
+      eos_token_id: 0
+      bos_token_id: 1
+      pad_token_id: 2
+      unk_token_id: 3
+      path_prefix: "stage1_8k"
+    smollm2_49k:
+      name: "smollm2-49k"
+      id: "HuggingFaceTB/SmolLM2-135M"
+      vocab_size: 49152
+      eos_token_id: 0
+      path_prefix: "stage1_49k"
+
+sources:
+  - name: fineweb_edu
+    repo_id: "HuggingFaceFW/fineweb_edu_100BT-shuffled"
+    revision: "main"
+    path_prefix: "data"
+    file_pattern: "*.parquet"
+    weight: 0.30
+    columns:
+      text: text
+      id: id
+      url: url
+      language: language
+      language_score: language_score
+      token_count: token_count
+      score: score
+      int_score: int_score
+      dataset: dataset
+    required_columns:
+      - text
+      - id
+      - language
+      - language_score
+      - token_count
+      - int_score
+    filters:
+      languages: [en]
+      min_language_score: 0.93
+      min_int_score: 3
+      min_token_count: 512
+      max_words: 50000
+      max_chars: 250000
+      missing_policy: reject
+
+  - name: cosmopedia_v2
+    repo_id: "HuggingFaceTB/smollm-corpus"
+    revision: "main"
+    path_prefix: "cosmopedia-v2"
+    file_pattern: "*.parquet"
+    weight: 0.20
+    columns:
+      text: text
+      token_count: token_length
+      dataset: seed_data
+    required_columns:
+      - text
+      - token_length
+    filters:
+      min_token_count: 512
+      max_words: 25000
+      max_chars: 150000
+      missing_policy: reject
+
+  - name: starcoder_python
+    repo_id: "bigcode/starcoderdata"
+    revision: "main"
+    path_prefix: "python"
+    file_pattern: "*.parquet"
+    weight: 0.30
+    columns:
+      text: content
+      id: id
+      dataset: max_stars_repo_name
+    required_columns:
+      - content
+    filters:
+      min_words: 30
+      min_chars: 100
+      max_words: 50000
+      max_chars: 250000
+
+  - name: finemath
+    repo_id: "HuggingFaceTB/finemath"
+    revision: "main"
+    path_prefix: "finemath-4plus"
+    file_pattern: "*.parquet"
+    weight: 0.20
+    columns:
+      text: text
+      url: url
+      language: language
+      language_score: language_score
+      token_count: token_count
+      score: score
+      int_score: int_score
+    required_columns:
+      - text
+      - language
+      - token_count
+      - int_score
+    filters:
+      languages: [en]
+      min_int_score: 4
+      min_token_count: 256
+      max_words: 25000
+      max_chars: 150000
+      missing_policy: reject
