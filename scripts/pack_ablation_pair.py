@@ -161,15 +161,20 @@ def _iter_hf_weighted_docs(cfg: dict[str, Any], seed: int, prefetch_dir: Path) -
         exhausted: set[str] = set()
 
         while len(exhausted) < len(sources):
-            domain = choose_deficit_domain(sources, bytes_by_domain, exhausted, seed)
+            try:
+                domain = choose_deficit_domain(sources, bytes_by_domain, exhausted, seed)
+            except StopIteration:
+                break
             if domain is None:
                 break
+            domain_key = domain["name"] if isinstance(domain, dict) else domain
             try:
-                doc = next(iters[domain])
+                doc = next(iters[domain_key])
             except StopIteration:
-                exhausted.add(domain)
+                exhausted.add(domain_key)
+                iters.pop(domain_key, None)
                 continue
-            bytes_by_domain[domain] += len(doc.encode("utf-8"))
+            bytes_by_domain[domain_key] += len(doc.encode("utf-8"))
             yield doc
     finally:
         prefetcher.close()
