@@ -13,13 +13,26 @@
 """
 from __future__ import annotations
 
+import os
+
+# Guard against libtpu.so autoloading or MDS probing on CPU-only / Cloud TPU VMs
+os.environ.setdefault("TORCH_DEVICE_BACKEND_AUTOLOAD", "0")
+os.environ.setdefault("PJRT_DEVICE", "CPU")
+os.environ.setdefault("TPU_SKIP_MDS_QUERY", "1")
+os.environ.setdefault("TOKENIZERS_PARALLELISM", "true")
+os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
+os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+os.environ.setdefault("HF_DATASETS_DISABLE_PROGRESS_BARS", "1")
+os.environ.setdefault("TRANSFORMERS_VERBOSITY", "error")
+
 import argparse
 import hashlib
 import io
 import json
-import os
+import logging
 from pathlib import Path
 import sys
+import time
 from typing import Any, Iterator
 
 import numpy as np
@@ -42,6 +55,41 @@ from smol_stream_pack import (  # noqa: E402
 )
 
 DEFAULT_CONFIG = REPO_ROOT / "configs" / "smol" / "ablation_tiny_reasoning.yaml"
+
+_NOISY_LOGGERS = (
+    "httpx",
+    "httpcore",
+    "huggingface_hub",
+    "datasets",
+    "fsspec",
+    "urllib3",
+    "transformers",
+)
+
+
+def _configure_runtime_logging() -> None:
+    """Silence verbose HTTP/HF info logs so live packing heartbeats remain readable."""
+    for name in _NOISY_LOGGERS:
+        logging.getLogger(name).setLevel(logging.WARNING)
+
+
+_configure_runtime_logging()
+
+
+def _log(msg: str) -> None:
+    print(msg, flush=True)
+
+
+def _format_eta(elapsed_s: float, done: int, total: int) -> str:
+    if done <= 0 or total <= done or elapsed_s <= 0:
+        return "00:00"
+    rate = done / elapsed_s
+    rem_s = max(0.0, (total - done) / rate)
+    mins, secs = divmod(int(rem_s), 60)
+    hours, mins = divmod(mins, 60)
+    if hours > 0:
+        return f"{hours:d}h{mins:02d}m"
+    return f"{mins:02d}m{secs:02d}s"
 
 
 def _doc_digest(text: str) -> bytes:
@@ -135,6 +183,10 @@ def _iter_hf_weighted_docs(cfg: dict[str, Any], seed: int, prefetch_dir: Path) -
             api, src, global_reverse=bool(cfg.get("reverse_files", False)),
             worker_id=0, num_workers=1, token=token,
         )
+        _log(
+            f"[source:{name}] discovered {len(files)} file(s) "
+            f"(weight={float(src.get('weight', 0.0)):.2f})"
+        )
         reader = DomainBatchReader(
             src,
             files,
@@ -173,6 +225,10 @@ def _iter_hf_weighted_docs(cfg: dict[str, Any], seed: int, prefetch_dir: Path) -
             except StopIteration:
                 exhausted.add(domain_key)
                 iters.pop(domain_key, None)
+                _log(
+                    f"[source:{domain_key}] exhausted after "
+                    f"{bytes_by_domain[domain_key] / (1024 * 1024):.1f} MiB"
+                )
                 continue
             bytes_by_domain[domain_key] += len(doc.encode("utf-8"))
             yield doc
@@ -335,9 +391,12 @@ def run_ablation_pack(
     shard_size_tokens: int | None = None,
     upload_repo_id: str | None = None,
     upload_private: bool = False,
+    log_interval_seconds: float = 10.0,
 ) -> dict[str, Any]:
+    _configure_runtime_logging()
     from transformers import AutoTokenizer
 
+    _configure_runtime_logging()
     cfg = load_config(config_path)
     seed = int(cfg.get("seed", 4242))
 
@@ -386,6 +445,15 @@ def run_ablation_pack(
     eval_dir = output_dir / "eval"
     eval_dir.mkdir(parents=True, exist_ok=True)
 
+    run_start = time.monotonic()
+    heartbeat_interval = max(0.0, float(log_interval_seconds))
+    _log(
+        f"[ablation] config={config_path} | output={output_dir} | "
+        f"tok_train={target_tok_bytes / (1024 * 1024):.1f} MiB | "
+        f"eval={target_eval_bytes / (1024 * 1024):.1f} MiB | "
+        f"train_target_8k={target_train_tokens:,} tok | shard_size={shard_tokens:,} tok"
+    )
+
     seen_hashes: set[bytes] = set()
     raw_iter = (
         _iter_local_corpus(local_corpus.expanduser().resolve())
@@ -396,24 +464,53 @@ def run_ablation_pack(
 
     # 1. Train (or load) custom Rust laugh-tok-8k tokenizer
     if tokenizer_dir is not None:
+        _log(f"[tokenizer] Loading existing laugh-tok-8k from {tokenizer_dir}")
         tok_8k = laugh_tok.LaughTokenizer.from_hf_tokenizer(str(tokenizer_dir))
         tok_8k.save_hf_tokenizer(str(tok_out_dir))
     else:
         corpus_tmp = output_dir / "_tokenizer_train_corpus.txt"
         written_bytes = 0
+        tok_docs = 0
+        t_collect = time.monotonic()
+        last_tok_log = t_collect
+        _log(
+            f"[tokenizer] Collecting ~{target_tok_bytes / (1024 * 1024):.1f} MiB "
+            f"of unique text for laugh-tok-{vocab_8k}..."
+        )
         with corpus_tmp.open("w", encoding="utf-8") as fh:
             for doc in doc_stream:
                 fh.write(doc)
                 written_bytes += len(doc.encode("utf-8"))
+                tok_docs += 1
+                now = time.monotonic()
+                if now - last_tok_log >= heartbeat_interval:
+                    elapsed = max(1e-6, now - t_collect)
+                    pct = min(100.0, 100.0 * written_bytes / max(1, target_tok_bytes))
+                    _log(
+                        f"[tokenizer] corpus {written_bytes / (1024 * 1024):.1f}/"
+                        f"{target_tok_bytes / (1024 * 1024):.1f} MiB ({pct:.1f}%) | "
+                        f"docs={tok_docs:,} | {(written_bytes / (1024 * 1024)) / elapsed:.1f} MiB/s"
+                    )
+                    last_tok_log = now
                 if written_bytes >= target_tok_bytes:
                     break
         if written_bytes == 0:
             raise RuntimeError("No documents available to train laugh-tok-8k")
+        t_train = time.monotonic()
+        _log(
+            f"[tokenizer] Training Rust BPE (vocab_size={vocab_8k}, min_freq={min_freq}) "
+            f"on {written_bytes / (1024 * 1024):.1f} MiB ({tok_docs:,} docs)..."
+        )
         tok_8k = laugh_tok.train_from_files(
             [str(corpus_tmp)], vocab_size=vocab_8k, min_frequency=min_freq
         )
         tok_8k.save_hf_tokenizer(str(tok_out_dir))
         corpus_tmp.unlink(missing_ok=True)
+        _log(
+            f"[tokenizer] Ready vocab_size={tok_8k.vocab_size} | "
+            f"cached_pretokens={tok_8k.cached_pretokens:,} | "
+            f"train_elapsed={time.monotonic() - t_train:.2f}s -> {tok_out_dir}"
+        )
 
     effective_vocab_8k = int(tok_8k.vocab_size)
     if eos_8k != int(tok_8k.eos_token_id):
@@ -435,11 +532,22 @@ def run_ablation_pack(
     eval_bytes_acc = 0
     eval_txt_name = str(eval_cfg.get("text_file", "heldout_val.txt"))
     eval_txt_path = eval_dir / eval_txt_name
+    t_eval = time.monotonic()
+    last_eval_log = t_eval
     with eval_txt_path.open("w", encoding="utf-8") as fh:
         for doc in doc_stream:
             fh.write(doc)
             eval_docs.append(doc)
             eval_bytes_acc += len(doc.encode("utf-8"))
+            now = time.monotonic()
+            if now - last_eval_log >= heartbeat_interval:
+                pct = min(100.0, 100.0 * eval_bytes_acc / max(1, target_eval_bytes))
+                _log(
+                    f"[eval] collecting {eval_bytes_acc / (1024 * 1024):.2f}/"
+                    f"{target_eval_bytes / (1024 * 1024):.2f} MiB ({pct:.1f}%) | "
+                    f"docs={len(eval_docs):,}"
+                )
+                last_eval_log = now
             if eval_bytes_acc >= target_eval_bytes:
                 break
     if not eval_docs:
@@ -493,6 +601,11 @@ def run_ablation_pack(
         },
     }
     atomic_write_json(eval_dir / "eval_manifest.json", eval_manifest)
+    _log(
+        f"[eval] utf8_bytes={utf8_bytes:,} ({len(eval_docs):,} docs) | "
+        f"8k={eval_tokens_8k:,} tok ({eval_tokens_8k / max(1, utf8_bytes):.3f} tok/B) | "
+        f"49k={eval_tokens_49k:,} tok ({eval_tokens_49k / max(1, utf8_bytes):.3f} tok/B)"
+    )
 
     # 3. Collect training documents & pack exact same shuffled docs for both tokenizers
     docs_buf: list[str] = []
@@ -500,58 +613,32 @@ def run_ablation_pack(
     est_total_tokens_8k = 0
     true_total_tokens_8k = 0
     true_total_tokens_49k = 0
+    train_docs_seen = 0
     shard_idx = 0
 
-    batch_docs: list[str] = []
-    for doc in doc_stream:
-        batch_docs.append(doc)
-        if len(batch_docs) < 256:
-            continue
-        encoded_lens = tok_8k.encode_batch(batch_docs, add_bos=False, add_eos=False)
-        for d, ids in zip(batch_docs, encoded_lens):
-            est_toks = min(len(ids), hard_doc_limit) + 1
-            docs_buf.append(d)
-            shard_tokens_8k_acc += est_toks
-            est_total_tokens_8k += est_toks
-            if shard_tokens_8k_acc >= shard_tokens or est_total_tokens_8k >= target_train_tokens:
-                c8, c49 = _write_paired_training_shard(
-                    docs=docs_buf,
-                    shard_idx=shard_idx,
-                    seed=seed,
-                    out_dir=output_dir,
-                    tok_8k=tok_8k,
-                    tok_49k=tok_49k,
-                    vocab_8k=effective_vocab_8k,
-                    vocab_49k=vocab_49k,
-                    eos_8k=eos_8k,
-                    eos_49k=eos_49k,
-                    prefix_8k=prefix_8k,
-                    prefix_49k=prefix_49k,
-                    max_doc_tokens=max_doc_tokens,
-                    hard_doc_limit=hard_doc_limit,
-                )
-                true_total_tokens_8k += c8
-                true_total_tokens_49k += c49
-                shard_idx += 1
-                docs_buf.clear()
-                shard_tokens_8k_acc = 0
-                if est_total_tokens_8k >= target_train_tokens:
-                    break
-        batch_docs.clear()
-        if est_total_tokens_8k >= target_train_tokens:
-            break
+    t_pack = time.monotonic()
+    last_train_log = t_pack
 
-    if batch_docs and est_total_tokens_8k < target_train_tokens:
-        encoded_lens = tok_8k.encode_batch(batch_docs, add_bos=False, add_eos=False)
-        for d, ids in zip(batch_docs, encoded_lens):
-            est_toks = min(len(ids), hard_doc_limit) + 1
-            docs_buf.append(d)
-            shard_tokens_8k_acc += est_toks
-            est_total_tokens_8k += est_toks
-            if est_total_tokens_8k >= target_train_tokens:
-                break
+    def _maybe_log_heartbeat(*, force: bool = False) -> None:
+        nonlocal last_train_log
+        now = time.monotonic()
+        if not force and (now - last_train_log < heartbeat_interval):
+            return
+        elapsed = max(1e-6, now - t_pack)
+        pct = min(100.0, 100.0 * est_total_tokens_8k / max(1, target_train_tokens))
+        rate_ktok = (est_total_tokens_8k / 1000.0) / elapsed
+        eta = _format_eta(elapsed, est_total_tokens_8k, target_train_tokens)
+        _log(
+            f"[train] {est_total_tokens_8k:,}/{target_train_tokens:,} 8k-tok ({pct:.1f}%) | "
+            f"shards={shard_idx} | docs={train_docs_seen:,} | "
+            f"{rate_ktok:.1f} ktok/s | eta={eta}"
+        )
+        last_train_log = now
 
-    if docs_buf:
+    def _flush_shard() -> None:
+        nonlocal shard_idx, true_total_tokens_8k, true_total_tokens_49k, shard_tokens_8k_acc
+        t_flush = time.monotonic()
+        n_docs = len(docs_buf)
         c8, c49 = _write_paired_training_shard(
             docs=docs_buf,
             shard_idx=shard_idx,
@@ -570,10 +657,61 @@ def run_ablation_pack(
         )
         true_total_tokens_8k += c8
         true_total_tokens_49k += c49
+        _log(
+            f"[shard {shard_idx:05d}] docs={n_docs:,} | "
+            f"{prefix_8k}={c8:,} tok ({(c8 * 2) / (1024 * 1024):.1f} MiB) | "
+            f"{prefix_49k}={c49:,} tok ({(c49 * 2) / (1024 * 1024):.1f} MiB) | "
+            f"flush={time.monotonic() - t_flush:.2f}s"
+        )
         shard_idx += 1
+        docs_buf.clear()
+        shard_tokens_8k_acc = 0
+
+    batch_docs: list[str] = []
+    for doc in doc_stream:
+        batch_docs.append(doc)
+        if len(batch_docs) < 256:
+            continue
+        encoded_lens = tok_8k.encode_batch(batch_docs, add_bos=False, add_eos=False)
+        for d, ids in zip(batch_docs, encoded_lens):
+            est_toks = min(len(ids), hard_doc_limit) + 1
+            docs_buf.append(d)
+            train_docs_seen += 1
+            shard_tokens_8k_acc += est_toks
+            est_total_tokens_8k += est_toks
+            if shard_tokens_8k_acc >= shard_tokens or est_total_tokens_8k >= target_train_tokens:
+                _flush_shard()
+                if est_total_tokens_8k >= target_train_tokens:
+                    break
+        batch_docs.clear()
+        _maybe_log_heartbeat()
+        if est_total_tokens_8k >= target_train_tokens:
+            break
+
+    if batch_docs and est_total_tokens_8k < target_train_tokens:
+        encoded_lens = tok_8k.encode_batch(batch_docs, add_bos=False, add_eos=False)
+        for d, ids in zip(batch_docs, encoded_lens):
+            est_toks = min(len(ids), hard_doc_limit) + 1
+            docs_buf.append(d)
+            train_docs_seen += 1
+            shard_tokens_8k_acc += est_toks
+            est_total_tokens_8k += est_toks
+            if shard_tokens_8k_acc >= shard_tokens or est_total_tokens_8k >= target_train_tokens:
+                _flush_shard()
+                if est_total_tokens_8k >= target_train_tokens:
+                    break
+
+    if docs_buf:
+        _flush_shard()
 
     if shard_idx == 0:
         raise RuntimeError("No training shards written; corpus exhausted during tokenizer/eval slices")
+
+    _maybe_log_heartbeat(force=True)
+    _log(
+        f"[ablation] Completed {shard_idx} paired shard(s) in {time.monotonic() - run_start:.2f}s | "
+        f"8k={true_total_tokens_8k:,} tok | 49k={true_total_tokens_49k:,} tok"
+    )
 
     if upload_repo_id:
         from huggingface_hub import HfApi
@@ -581,6 +719,7 @@ def run_ablation_pack(
         token = os.environ.get("HF_TOKEN")
         if not token:
             raise RuntimeError("HF_TOKEN is required when --upload-repo-id is specified")
+        _log(f"[upload] Uploading {output_dir} -> dataset:{upload_repo_id} (private={upload_private})")
         api = HfApi(token=token.strip())
         api.create_repo(
             repo_id=upload_repo_id,
@@ -594,6 +733,7 @@ def run_ablation_pack(
             repo_type="dataset",
             commit_message="Add paired laugh-tok-8k vs smollm2-49k ablation shards and eval manifest",
         )
+        _log(f"[upload] Finished upload to https://huggingface.co/datasets/{upload_repo_id}")
 
     return {
         "output_dir": str(output_dir),
@@ -618,12 +758,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--eval-bytes", type=int, default=None)
     parser.add_argument("--train-target-tokens", type=int, default=None)
     parser.add_argument("--shard-size-tokens", type=int, default=None)
+    parser.add_argument("--log-interval-seconds", type=float, default=10.0)
     parser.add_argument("--upload-repo-id", default=None)
     parser.add_argument("--upload-private", action="store_true")
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
+    _configure_runtime_logging()
     args = parse_args(argv)
     summary = run_ablation_pack(
         config_path=args.config,
@@ -637,6 +779,7 @@ def main(argv: list[str] | None = None) -> int:
         shard_size_tokens=args.shard_size_tokens,
         upload_repo_id=args.upload_repo_id,
         upload_private=args.upload_private,
+        log_interval_seconds=args.log_interval_seconds,
     )
     print(json.dumps(summary, indent=2), flush=True)
     return 0

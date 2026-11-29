@@ -396,3 +396,84 @@ def test_iter_hf_weighted_docs_with_ablation_config(tmp_path: Path, monkeypatch)
     assert len(yielded) == len(expected_docs) == 8
     assert sorted(yielded) == sorted(expected_docs)
 
+
+def test_pack_ablation_runtime_guards_and_live_logging(tmp_path: Path, capsys) -> None:
+    import logging
+    import os
+    import subprocess
+    import sys
+
+    clean_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k
+        not in {
+            "TORCH_DEVICE_BACKEND_AUTOLOAD",
+            "PJRT_DEVICE",
+            "TPU_SKIP_MDS_QUERY",
+            "TOKENIZERS_PARALLELISM",
+            "HF_XET_HIGH_PERFORMANCE",
+        }
+    }
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import logging, os, scripts.pack_ablation_pair as p; "
+                "assert os.environ['TORCH_DEVICE_BACKEND_AUTOLOAD'] == '0'; "
+                "assert os.environ['PJRT_DEVICE'] == 'CPU'; "
+                "assert os.environ['TPU_SKIP_MDS_QUERY'] == '1'; "
+                "assert os.environ['TOKENIZERS_PARALLELISM'] == 'true'; "
+                "assert os.environ['HF_XET_HIGH_PERFORMANCE'] == '1'; "
+                "assert logging.getLogger('httpx').level >= logging.WARNING; "
+                "assert logging.getLogger('huggingface_hub').level >= logging.WARNING; "
+                "print('GUARDS_OK')"
+            ),
+        ],
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "GUARDS_OK" in probe.stdout
+
+    corpus_jsonl = tmp_path / "corpus.jsonl"
+    rows = [
+        {
+            "text": (
+                f"Doc {i}:    def f_{i}(x):\n"
+                f"        return x + {2000 + i}\n"
+            )
+            * 4
+        }
+        for i in range(120)
+    ]
+    corpus_jsonl.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+    tok_src = tmp_path / "tok_src.txt"
+    _build_training_corpus(tok_src)
+    base_tok = laugh_tok.train_from_files([str(tok_src)], vocab_size=400, min_frequency=2)
+    base_dir = tmp_path / "base_tok"
+    base_tok.save_hf_tokenizer(str(base_dir))
+
+    capsys.readouterr()
+    run_ablation_pack(
+        config_path=Path("configs/smol/ablation_tiny_reasoning.yaml"),
+        output_dir=tmp_path / "out",
+        local_corpus=corpus_jsonl,
+        smollm2_tokenizer_override=str(base_dir),
+        tokenizer_train_bytes=12_000,
+        eval_bytes=5_000,
+        train_target_tokens=3_000,
+        shard_size_tokens=2_000,
+        log_interval_seconds=0.0,
+    )
+    captured = capsys.readouterr().out
+    assert "[ablation] config=" in captured
+    assert "[tokenizer] Ready vocab_size=" in captured
+    assert "[eval] utf8_bytes=" in captured
+    assert "[shard 00000]" in captured
+    assert "[train] " in captured and "ktok/s" in captured
+
+
