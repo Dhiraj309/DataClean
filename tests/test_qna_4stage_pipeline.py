@@ -654,19 +654,221 @@ def test_qna_notebooks_nbformat4_and_cli_parity() -> None:
         nb = json.loads(nb_path.read_text(encoding="utf-8"))
         assert nb["nbformat"] == 4
         for cell in nb["cells"]:
+            src_all = "".join(cell["source"])
+            assert "google.colab.drive" not in src_all
+            assert "/content/drive" not in src_all
             if cell["cell_type"] == "code":
                 assert cell["outputs"] == []
-                src = "".join(cell["source"])
                 for script_name, parser_fn in (
                     ("qna_build_tokenizer.py", qbt.parse_args),
                     ("qna_prepare_data.py", qna.parse_args),
                 ):
-                    if script_name in src:
+                    if script_name in src_all:
                         # Extract python3 <script> ... command string and verify all --flags parse
-                        for m in re.finditer(rf'f"python3 {re.escape(script_name)} ([^"]+)"', src):
+                        for m in re.finditer(rf'f"python3 {re.escape(script_name)} ([^"]+)"', src_all):
                             cmd_body = re.sub(r"\{[^}]+\}", "DUMMY", m.group(1))
                             # Replace multiline f-string concatenation artifacts
                             cmd_body = cmd_body.replace('"\n    f"', " ").replace('"\n        f"', " ")
                             tokens = shlex.split(cmd_body)
                             parser_fn(tokens)
+
+
+def test_dual_count_and_time_flush_triggers(tmp_path: Path) -> None:
+    import time
+
+    batches: list[list[str]] = []
+
+    def slow_docs():
+        for i in range(3):
+            if i == 2:
+                time.sleep(0.06)
+            yield [10, 11, 12, 13, 14]
+
+    summary = pack_token_documents_to_shards(
+        slow_docs(),
+        tmp_path,
+        vocab_size=64,
+        token_dtype="uint16",
+        shard_prefix="stage1",
+        shard_tokens=5,
+        flush_every_shards=10,
+        flush_interval_seconds=0.04,
+        on_shard_batch=lambda mpaths, _idx, _t, _d: batches.append([p.name for p in mpaths]),
+    )
+    assert summary.next_shard_index == 3
+    # Time threshold triggered an intermediate flush before count=10 was reached
+    assert len(batches) >= 2
+    assert sum(len(b) for b in batches) == 3
+
+
+def test_atomic_cumulative_manifest_and_cold_vm_hf_resume(tmp_path: Path) -> None:
+    from qna_shard_writer import load_hf_resume_state
+
+    # In-memory fake HF Hub storing committed files
+    hub_files: dict[str, bytes] = {}
+
+    class FakeCommitHubApi:
+        def create_commit(self, *, repo_id, operations, commit_message, repo_type="dataset", token=None):
+            for op in operations:
+                hub_files[op.path_in_repo] = Path(op.path_or_fileobj).read_bytes()
+
+        def list_repo_files(self, *, repo_id, repo_type="dataset"):
+            return sorted(hub_files.keys())
+
+        def download_json(self, path_in_repo):
+            if path_in_repo not in hub_files:
+                raise FileNotFoundError(path_in_repo)
+            return json.loads(hub_files[path_in_repo].decode("utf-8"))
+
+    api = FakeCommitHubApi()
+    raw_rows = [
+        {"text": f"Unique document {i} explaining packed binary shards and atomic commits."}
+        for i in range(10)
+    ]
+    spec = qna.CorpusSourceSpec(repo_id="dummy/ds", weight=1.0, text_columns=("text",))
+    tok = MockQnATokenizer()
+
+    # Run 1 on VM-A: produce first 2 shards (4 docs) and commit atomically
+    vm_a_dir = tmp_path / "vm_a"
+    committed_a: list[dict] = []
+    prog_a = {"raw": 0, "seen": 0, "offsets": {}, "c_raw": 0, "c_seen": 0, "c_offsets": {}}
+
+    def track_a(it):
+        for x in it:
+            prog_a["c_raw"] = prog_a["raw"]
+            prog_a["c_seen"] = prog_a["seen"]
+            prog_a["c_offsets"] = dict(prog_a["offsets"])
+            yield x
+
+    stream_a = track_a(
+        qna.stream_tokenized_documents_parallel(
+            [spec],
+            tokenizer=tok,
+            tokenizer_dir=None,
+            eos_id=tok.eos_token_id,
+            workers=1,
+            doc_batch_size=1,
+            max_total_documents=4,
+            seed=42,
+            loader_fn=lambda *a, **k: list(raw_rows),
+            enable_quality_filters=False,
+            on_document_seen=lambda c: prog_a.__setitem__("seen", c),
+            on_raw_document_consumed=lambda c: prog_a.__setitem__("raw", c),
+            on_source_offsets=lambda o: prog_a.__setitem__("offsets", o),
+        )
+    )
+    pack_token_documents_to_shards(
+        stream_a,
+        vm_a_dir,
+        vocab_size=len(tok),
+        token_dtype="uint16",
+        shard_prefix="stage1",
+        shard_tokens=10,  # ~2 docs per shard -> 2 shards
+        flush_every_shards=1,
+        on_shard_batch=lambda manifests, next_idx, tot_toks, tot_docs: upload_and_prune_shard_batch(
+            manifests,
+            hf_upload_repo="owner/qna-ds",
+            hf_path_prefix="stage1_21b",
+            prune_local=True,
+            compress="zstd",
+            zstd_level=3,
+            stage="stage1",
+            next_shard_index=next_idx,
+            total_tokens=tot_toks,
+            total_documents=tot_docs,
+            seen_documents=prog_a["c_seen"],
+            raw_documents_consumed=prog_a["c_raw"],
+            source_offsets=prog_a["c_offsets"],
+            committed_shards=committed_a,
+            hf_api=api,
+        ),
+    )
+
+    assert "stage1_21b/manifest.json" in hub_files
+    assert "_state/stage1_21b_cursor.json" in hub_files
+    assert any(k.endswith(".bin.zst") for k in hub_files)
+    assert any(k.endswith(".documents.u64.zst") for k in hub_files)
+    assert list(vm_a_dir.glob("*.bin")) == []
+
+    # Run 2 on brand-new cold VM-B (empty local disk): auto-resume from HF Hub
+    vm_b_dir = tmp_path / "vm_b"
+    resumed = load_hf_resume_state(
+        "owner/qna-ds",
+        path_prefix="stage1_21b",
+        stage="stage1",
+        hf_api=api,
+    )
+    assert resumed["next_shard_index"] == len(committed_a)
+    assert resumed["raw_documents_consumed"] == 4
+    assert resumed["source_offsets"][qna._source_key(spec, 0)] == 4
+
+    committed_b = list(resumed["committed_shards"])
+    prog_b = {
+        "raw": resumed["raw_documents_consumed"],
+        "seen": resumed["seen_documents"],
+        "offsets": dict(resumed["source_offsets"]),
+        "c_raw": resumed["raw_documents_consumed"],
+        "c_seen": resumed["seen_documents"],
+        "c_offsets": dict(resumed["source_offsets"]),
+    }
+
+    def track_b(it):
+        for x in it:
+            prog_b["c_raw"] = prog_b["raw"]
+            prog_b["c_seen"] = prog_b["seen"]
+            prog_b["c_offsets"] = dict(prog_b["offsets"])
+            yield x
+
+    stream_b = track_b(
+        qna.stream_tokenized_documents_parallel(
+            [spec],
+            tokenizer=tok,
+            tokenizer_dir=None,
+            eos_id=tok.eos_token_id,
+            workers=1,
+            doc_batch_size=1,
+            raw_skip_documents=resumed["raw_documents_consumed"],
+            source_offsets=resumed["source_offsets"],
+            seed=42,
+            loader_fn=lambda *a, **k: list(raw_rows),
+            enable_quality_filters=False,
+            on_document_seen=lambda c: prog_b.__setitem__("seen", resumed["seen_documents"] + c),
+            on_raw_document_consumed=lambda c: prog_b.__setitem__("raw", c),
+            on_source_offsets=lambda o: prog_b.__setitem__("offsets", o),
+        )
+    )
+    s_b = pack_token_documents_to_shards(
+        stream_b,
+        vm_b_dir,
+        vocab_size=len(tok),
+        token_dtype="uint16",
+        shard_prefix="stage1",
+        shard_tokens=10,
+        start_shard_index=resumed["next_shard_index"],
+        flush_every_shards=2,
+        on_shard_batch=lambda manifests, next_idx, tot_toks, tot_docs: upload_and_prune_shard_batch(
+            manifests,
+            hf_upload_repo="owner/qna-ds",
+            hf_path_prefix="stage1_21b",
+            prune_local=True,
+            compress="zstd",
+            zstd_level=3,
+            stage="stage1",
+            next_shard_index=next_idx,
+            total_tokens=resumed["total_tokens"] + tot_toks,
+            total_documents=resumed["total_documents"] + tot_docs,
+            seen_documents=prog_b["c_seen"],
+            raw_documents_consumed=prog_b["c_raw"],
+            source_offsets=prog_b["c_offsets"],
+            committed_shards=committed_b,
+            hf_api=api,
+        ),
+    )
+    assert s_b.total_documents == 6  # remaining docs 4..9 -> zero duplicates, zero skips
+    cum_manifest = json.loads(hub_files["stage1_21b/manifest.json"].decode("utf-8"))
+    assert cum_manifest["shard_count"] == len(committed_b)
+    assert cum_manifest["total_documents"] == 10
+    shard_ids = [s["shard_id"] for s in cum_manifest["shards"]]
+    assert shard_ids == [f"stage1_{i:05d}" for i in range(len(committed_b))]
+
 
