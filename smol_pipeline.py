@@ -270,7 +270,15 @@ def _check_max(value: Any, threshold: Any) -> bool:
 
 
 def accepts(row: dict[str, Any], filters: dict[str, Any]) -> tuple[bool, str | None]:
-    if not row["text"].strip():
+    text = row["text"]
+    if filters.get("strip_boilerplate"):
+        from qna_scrubber import strip_web_boilerplate
+
+        text = strip_web_boilerplate(text)
+        row["text"] = text
+        row["word_count"] = len(text.split())
+        row["char_count"] = len(text)
+    if not text.strip():
         return False, "empty_text"
     if not _check_min(row["word_count"], filters.get("min_words")):
         return False, "too_few_words"
@@ -304,6 +312,40 @@ def accepts(row: dict[str, Any], filters: dict[str, Any]) -> tuple[bool, str | N
             continue
         if value < threshold:
             return False, threshold_key
+
+    max_dup = filters.get("max_dup_line_ratio")
+    max_rep5 = filters.get("max_rep_5gram_ratio")
+    min_en = filters.get("min_english_score")
+    max_code_line = filters.get("max_code_line_len")
+    min_code_alnum = filters.get("min_code_alnum_ratio")
+    check_py = bool(filters.get("check_python_syntax", False))
+    if any(
+        v is not None for v in (max_dup, max_rep5, min_en, max_code_line, min_code_alnum)
+    ) or check_py:
+        from qna_scrubber import (
+            duplicate_line_ratio,
+            english_heuristic_score,
+            passes_code_quality_filter,
+            passes_python_syntax_filter,
+            repeated_ngram_ratio,
+        )
+
+        if max_dup is not None and duplicate_line_ratio(text) > float(max_dup):
+            return False, "max_dup_line_ratio"
+        if max_rep5 is not None and repeated_ngram_ratio(text, n=5) > float(max_rep5):
+            return False, "max_rep_5gram_ratio"
+        if min_en is not None and row.get("language_score") is None:
+            if english_heuristic_score(text) < float(min_en):
+                return False, "min_english_score"
+        if max_code_line is not None or min_code_alnum is not None:
+            if not passes_code_quality_filter(
+                text,
+                max_line_len=int(max_code_line if max_code_line is not None else 500),
+                min_alnum_ratio=float(min_code_alnum if min_code_alnum is not None else 0.20),
+            ):
+                return False, "code_quality"
+        if check_py and not passes_python_syntax_filter(text):
+            return False, "python_syntax"
     return True, None
 
 

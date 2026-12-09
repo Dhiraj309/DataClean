@@ -1,0 +1,412 @@
+from __future__ import annotations
+
+from array import array
+import hashlib
+import json
+from pathlib import Path
+import sys
+from typing import Any
+
+import pytest
+
+import qna_prepare_data as qna
+from qna_scrubber import (
+    DEFAULT_EVAL_BENCHMARK_PATH,
+    SMOLTALK2_SFT_ENGLISH_NO_THINK_ALLOWLIST,
+    build_eval_13gram_index,
+    clean_and_filter_document,
+    deduplicate_and_decontaminate_preferences,
+    deduplicate_and_decontaminate_sft,
+    duplicate_line_ratio,
+    english_heuristic_score,
+    filter_smoltalk2_mid_conversation,
+    filter_smoltalk2_sft_trajectory,
+    has_ngram_overlap,
+    is_allowed_smoltalk2_split,
+    passes_code_quality_filter,
+    passes_python_syntax_filter,
+    repeated_ngram_ratio,
+    strip_web_boilerplate,
+)
+from qna_shard_writer import (
+    compress_file_zstd,
+    decompress_file_zstd,
+    load_pack_cursor,
+    pack_token_documents_to_shards,
+    upload_and_prune_shard_batch,
+    write_packed_binary_shard,
+)
+from smol_pipeline import accepts, normalize_row
+
+
+class MockQnATokenizer:
+    """Deterministic minimal Q&A tokenizer with all 13 required special tokens."""
+
+    def __init__(self) -> None:
+        specials = [
+            "<|pad|>",
+            "<|bos|>",
+            "<|eos|>",
+            "<|unk|>",
+            "<|user|>",
+            "<|assistant|>",
+            "<|search|>",
+            "</|search|>",
+            "<|python|>",
+            "</|python|>",
+            "<|tool_out|>",
+            "</|tool_out|>",
+            "<|end|>",
+        ]
+        self._vocab: dict[str, int] = {tok: i for i, tok in enumerate(specials)}
+        for b in range(256):
+            self._vocab[f"<byte_{b}>"] = len(specials) + b
+        self.eos_token_id = self._vocab["<|eos|>"]
+        self.pad_token_id = self._vocab["<|pad|>"]
+
+    def __len__(self) -> int:
+        return len(self._vocab)
+
+    def get_vocab(self) -> dict[str, int]:
+        return dict(self._vocab)
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        del add_special_tokens
+        if text in self._vocab:
+            return [self._vocab[text]]
+        # Encode whitespace-delimited tokens deterministically into [13..268]
+        out: list[int] = []
+        for word in text.split():
+            h = sum(ord(ch) for ch in word) % 256
+            out.append(13 + h)
+        return out
+
+
+def test_stage1_21b_and_stage2_4b_mix_weights_and_auth_guards() -> None:
+    s1 = qna.build_stage1_21b_sources()
+    assert abs(sum(s.weight for s in s1) - 1.0) < 1e-9
+    by_repo_s1 = {}
+    for s in s1:
+        by_repo_s1[s.repo_id] = by_repo_s1.get(s.repo_id, 0.0) + s.weight
+    assert pytest.approx(by_repo_s1[qna.FINEPDFS_DCLM_FINEWEB_REPO]) == 0.65
+    assert pytest.approx(by_repo_s1[qna.FINEPHRASE_REPO]) == 0.15
+    assert pytest.approx(by_repo_s1[qna.STARCODERDATA_REPO]) == 0.12
+    assert pytest.approx(by_repo_s1[qna.FINEMATH_REPO]) == 0.08
+
+    s2 = qna.build_stage2_4b_sources()
+    assert abs(sum(s.weight for s in s2) - 1.0) < 1e-9
+    s2_swallow = qna.build_stage2_4b_sources(
+        math_source="swallow_math_v2",
+        code_source="swallow_code_v2",
+    )
+    assert any(s.repo_id == qna.SWALLOW_MATH_V2_REPO for s in s2_swallow)
+    assert any(s.repo_id == qna.SWALLOW_CODE_V2_REPO for s in s2_swallow)
+
+    # Gated repo auth error raises PermissionError with actionable message
+    def gated_loader(repo_id, *args, **kwargs):
+        raise RuntimeError("401 Client Error: Cannot access gated repo bigcode/starcoderdata")
+
+    with pytest.raises(PermissionError, match="bigcode/starcoderdata"):
+        qna._open_streaming_dataset(s1[2], loader_fn=gated_loader)
+
+    # Missing text/content columns raises ValueError cleanly
+    bad_spec = qna.CorpusSourceSpec(repo_id="dummy/bad", weight=1.0, text_columns=("text", "content"))
+    with pytest.raises(ValueError, match="contain none of expected columns"):
+        list(
+            qna.stream_weighted_corpus(
+                [bad_spec],
+                max_total_documents=5,
+                loader_fn=lambda *a, **k: [{"blob_id": f"b{i}"} for i in range(12)],
+            )
+        )
+
+
+def test_quality_scrubbers_repetition_boilerplate_english_and_python_syntax() -> None:
+    # Boilerplate + short length hygiene
+    noisy_short = "Accept all cookies\nEnable JavaScript\nAll rights reserved.\nHi."
+    assert strip_web_boilerplate(noisy_short) == "Hi."
+    assert clean_and_filter_document(noisy_short) is None
+
+    # Duplicate line ratio > 50%
+    dup_lines = "\n".join(["Repeated boilerplate sentence about system logs."] * 6 + ["Unique closing line."])
+    assert duplicate_line_ratio(dup_lines) > 0.50
+    assert clean_and_filter_document(dup_lines, min_chars=50) is None
+
+    # Repeated 5-gram ratio > 30%
+    rep_5gram = " ".join(["the quick brown fox jumped over the fence"] * 8)
+    assert repeated_ngram_ratio(rep_5gram, n=5) > 0.30
+    assert clean_and_filter_document(rep_5gram, min_chars=50) is None
+
+    # Non-English rejection (< 0.80 heuristic) vs clean English acceptance
+    spanish = (
+        "Los modelos de lenguaje grandes utilizan mecanismos de atención para procesar "
+        "secuencias de texto con mucha precisión y rendimiento en múltiples tareas."
+    ) * 3
+    assert english_heuristic_score(spanish) < 0.80
+    assert clean_and_filter_document(spanish) is None
+
+    english = (
+        "Transformers process packed sequences efficiently when document boundaries are masked "
+        "using uint64 offset sidecars and rotary positional embeddings across layers. "
+        "Careful learning rate schedules and clean validation splits allow tiny models to "
+        "generalize cleanly without overfitting noisy web boilerplate."
+    )
+    assert english_heuristic_score(english) >= 0.80
+    assert clean_and_filter_document(english) is not None
+
+    # Python & Code hygiene
+    minified = "x=" + ("1+" * 300) + "1"
+    assert not passes_code_quality_filter(minified, max_line_len=500)
+    assert clean_and_filter_document(minified, is_code=True, is_python=True) is None
+
+    broken_py = "def broken(a, b):\n    if a == b\n        return a + b\n" * 3
+    assert not passes_python_syntax_filter(broken_py)
+    assert clean_and_filter_document(broken_py, is_code=True, is_python=True, min_code_chars=20) is None
+
+    valid_py = (
+        "def add(a: int, b: int) -> int:\n"
+        "    return a + b\n\n"
+        "def multiply(x: float, y: float) -> float:\n"
+        "    result = x * y\n"
+        "    return result\n"
+    )
+    assert passes_python_syntax_filter(valid_py)
+    assert clean_and_filter_document(valid_py, is_code=True, is_python=True, min_code_chars=20) is not None
+
+    # Verify smol_pipeline.accepts() exposes opt-in scrubber keys cleanly
+    cfg_norm = {"source": {"repo_id": "dummy/py"}}
+    row_bad = normalize_row({"text": broken_py}, cfg_norm, "starcoder_python")
+    ok_bad, reason_bad = accepts(row_bad, {"check_python_syntax": True})
+    assert not ok_bad and reason_bad == "python_syntax"
+    row_ok = normalize_row({"text": valid_py}, cfg_norm, "starcoder_python")
+    ok_good, _ = accepts(row_ok, {"check_python_syntax": True, "max_dup_line_ratio": 0.50})
+    assert ok_good
+
+
+def test_smoltalk2_mid_3800_and_sft_english_no_think_allowlist() -> None:
+    tok = MockQnATokenizer()
+    # Stage 2 Mid <= 3,800 token filter
+    short_turns = [
+        {"role": "user", "content": "Explain why TCP uses sequence numbers."},
+        {"role": "assistant", "content": "TCP assigns byte sequence numbers so receivers reorder packets reliably."},
+    ]
+    short_fmt = qna.format_stage2_conversation(short_turns)
+    assert filter_smoltalk2_mid_conversation(short_turns, formatted_text=short_fmt, tokenizer=tok, max_tokens=3800)
+
+    long_turns = [
+        {"role": "user", "content": "Solve a hard olympiad proof."},
+        {"role": "assistant", "content": "<think>" + ("reasoning step alpha beta gamma " * 1000) + "</think>Answer: 42."},
+    ]
+    long_fmt = qna.format_stage2_conversation(long_turns)
+    assert not filter_smoltalk2_mid_conversation(long_turns, formatted_text=long_fmt, tokenizer=tok, max_tokens=3800)
+
+    # Stage 3 SFT allowlist blocks multilingual & _think splits
+    assert not is_allowed_smoltalk2_split("SFT", "smoltalk_multilingual_8languages_lang_5_no_think")
+    assert not is_allowed_smoltalk2_split("SFT", "LongAlign_64k_Qwen3_32B_yarn_131k_think")
+    assert not is_allowed_smoltalk2_split("SFT", "OpenThoughts3_1.2M_think")
+    assert is_allowed_smoltalk2_split("SFT", SMOLTALK2_SFT_ENGLISH_NO_THINK_ALLOWLIST[0])
+    assert not is_allowed_smoltalk2_split("Preference", "tulu_3_8b_pref_mix_Qwen3_32B_Qwen3_0.6B_think")
+    assert is_allowed_smoltalk2_split("Preference", "llama_3.1_tulu_3_8b_preference_mixture_no_think")
+
+    with pytest.raises(ValueError, match="English-only _no_think policy"):
+        list(qna._open_smoltalk2_rows("SFT", split="smoltalk_multilingual_8languages_lang_5_no_think"))
+
+    # filter_smoltalk2_sft_trajectory rejects non-English, <think>, and >4096 tokens
+    assert filter_smoltalk2_sft_trajectory(
+        [
+            {"role": "user", "content": "¿Cuál es la capital de Francia en el mapa europeo?"},
+            {"role": "assistant", "content": "La capital de Francia es París, situada en el norte del país."},
+        ],
+        tokenizer=tok,
+    ) is None
+    assert filter_smoltalk2_sft_trajectory(
+        [
+            {"role": "user", "content": "What is 2 + 2?"},
+            {"role": "assistant", "content": "<think>Add two and two to obtain four.</think>4"},
+        ],
+        tokenizer=tok,
+    ) is None
+    assert filter_smoltalk2_sft_trajectory(short_turns, tokenizer=tok, max_tokens=4096) is not None
+
+
+def test_13gram_substring_decontamination_and_prompt_dedup() -> None:
+    assert DEFAULT_EVAL_BENCHMARK_PATH.is_file()
+    grams, exact_prompts = build_eval_13gram_index(DEFAULT_EVAL_BENCHMARK_PATH)
+    assert len(exact_prompts) >= 90
+
+    # qna_001 prompt in benchmarks/qna_eval_100.json
+    contaminated_sub = "Random prefix text before Which city serves as the capital of Australia? and trailing text."
+    assert has_ngram_overlap(contaminated_sub, grams, exact_prompts=exact_prompts)
+
+    # 13-gram overlap from mock_search_results snippet in qna_001
+    snippet_13gram = (
+        "Canberra is the federal capital city of Australia selected in 1908 as a compromise between Sydney and Melbourne"
+    )
+    assert has_ngram_overlap(snippet_13gram, grams, exact_prompts=exact_prompts)
+
+    clean_sft = [
+        [
+            {"role": "user", "content": "Which city serves as the capital of Australia?"},
+            {"role": "assistant", "content": "Canberra."},
+        ],
+        [
+            {"role": "user", "content": "Explain RMSNorm stability in deep networks."},
+            {"role": "assistant", "content": "RMSNorm rescales activations by root mean square."},
+        ],
+        [
+            {"role": "user", "content": "explain   rmsnorm stability in deep networks!"},
+            {"role": "assistant", "content": "Duplicate prompt variation."},
+        ],
+    ]
+    kept_sft = list(deduplicate_and_decontaminate_sft(clean_sft, eval_path=DEFAULT_EVAL_BENCHMARK_PATH))
+    assert len(kept_sft) == 1
+    assert "RMSNorm" in kept_sft[0][0]["content"]
+
+    prefs = [
+        {"prompt": "Which city serves as the capital of Australia?", "chosen": "Canberra", "rejected": "Sydney"},
+        {"prompt": "Compute 46 * 23.", "chosen": "1058", "rejected": "1048"},
+        {"prompt": "Compute 46 * 23!", "chosen": "1058", "rejected": "999"},
+    ]
+    kept_prefs = deduplicate_and_decontaminate_preferences(prefs, eval_path=DEFAULT_EVAL_BENCHMARK_PATH)
+    assert len(kept_prefs) == 1
+    assert kept_prefs[0]["chosen"] == "1058"
+
+
+def test_resumable_cursor_skip_zstd_hfxet_and_sidecars(tmp_path: Path, monkeypatch) -> None:
+    tok = MockQnATokenizer()
+    raw_rows = [
+        {"text": f"Unique clean English document number {i} discussing transformer scaling laws and rotary embeddings."}
+        for i in range(12)
+    ]
+
+    spec = qna.CorpusSourceSpec(repo_id="dummy/stage1", weight=1.0, text_columns=("text",))
+    cursor_path = tmp_path / "cursor.json"
+    out_dir = tmp_path / "shards"
+
+    # Run 1: stream docs 0..5, flush after shard 0
+    docs_run1 = []
+    progress1 = {"seen": 0, "raw": 0, "c_seen": 0, "c_raw": 0}
+
+    def track1(it):
+        for x in it:
+            progress1["c_seen"] = progress1["seen"]
+            progress1["c_raw"] = progress1["raw"]
+            yield x
+
+    stream1 = track1(
+        qna.stream_weighted_corpus(
+            [spec],
+            max_total_documents=6,
+            seed=42,
+            loader_fn=lambda *a, **k: list(raw_rows),
+            enable_quality_filters=False,
+            on_document_seen=lambda c: progress1.__setitem__("seen", c),
+            on_raw_document_consumed=lambda c: progress1.__setitem__("raw", c),
+        )
+    )
+    tok_docs1 = ([*tok.encode(t), tok.eos_token_id] for t in stream1)
+    uploaded_batches: list[list[str]] = []
+
+    class FakeApi:
+        def upload_file(self, *, path_or_fileobj, path_in_repo, repo_id, repo_type):
+            uploaded_batches.append([path_in_repo, Path(path_or_fileobj).name])
+
+    def on_batch1(manifests, next_idx, tot_toks, tot_docs):
+        upload_and_prune_shard_batch(
+            manifests,
+            hf_upload_repo="owner/dummy-ds",
+            hf_path_prefix="stage1",
+            prune_local=True,
+            compress="zstd",
+            cursor_path=cursor_path,
+            next_shard_index=next_idx,
+            total_tokens=tot_toks,
+            total_documents=tot_docs,
+            seen_documents=progress1["c_seen"],
+            raw_documents_consumed=progress1["c_raw"],
+            hf_api=FakeApi(),
+        )
+
+    s1 = pack_token_documents_to_shards(
+        tok_docs1,
+        out_dir,
+        vocab_size=len(tok),
+        shard_prefix="stage1",
+        shard_tokens=30,
+        flush_every_shards=1,
+        on_shard_batch=on_batch1,
+    )
+    import os
+    assert os.environ["HF_XET_HIGH_PERFORMANCE"] == "1"
+    assert any(item[1].endswith(".bin.zst") for item in uploaded_batches)
+    # Local files pruned cleanly
+    assert list(out_dir.glob("*.bin")) == []
+
+    # Cursor saved and resumes from exact raw_documents_consumed without overlap/gap
+    cur = load_pack_cursor(cursor_path)
+    assert cur["next_shard_index"] == s1.next_shard_index
+    assert cur["raw_documents_consumed"] > 0
+
+    resumed_texts = list(
+        qna.stream_weighted_corpus(
+            [spec],
+            max_total_documents=12,
+            raw_skip_documents=cur["raw_documents_consumed"],
+            seed=42,
+            loader_fn=lambda *a, **k: list(raw_rows),
+            enable_quality_filters=False,
+        )
+    )
+    expected_tail = [r["text"] for r in raw_rows[cur["raw_documents_consumed"] :]]
+    assert resumed_texts == expected_tail
+
+    # Verify Stage 3 TokenSidecar manifest & binary schema compatibility
+    sft_turns = qna.build_stage3_tool_and_abstention_trajectories(target_count=4)[1]
+    encoded = qna.encode_sft_trajectory(sft_turns, tok, max_length=256)
+    assert encoded is not None
+    assert encoded["loss_mask"][0] == 0 and encoded["target_ids"][0] == -100  # <|user|> masked
+    assert 1 in encoded["loss_mask"]  # assistant tokens supervised
+    assert encoded["loss_mask"][-1] == 0 and encoded["target_ids"][-1] == -100  # <|eos|> masked
+
+    sidecar_dir = tmp_path / "sidecars"
+    man_path = write_packed_binary_shard(
+        [encoded["input_ids"]],
+        sidecar_dir,
+        shard_id="stage3_sft_00000",
+        vocab_size=len(tok),
+        target_id_documents=[encoded["target_ids"]],
+        loss_mask_documents=[encoded["loss_mask"]],
+    )
+    man = json.loads(man_path.read_text(encoding="utf-8"))
+    assert man["compatibility_profile"] == "explicit_v1"
+    assert man["token_dtype"] == "uint32"
+    assert man["documents"]["storage"] == "uint64_offsets"
+    assert man["target_ids"]["dtype"] == "int64"
+    assert man["loss_mask"]["dtype"] == "uint8"
+    assert hashlib.sha256((sidecar_dir / man["data_path"]).read_bytes()).hexdigest() == man["sha256"]
+
+    # Verify zstd roundtrip
+    raw_bin = sidecar_dir / man["data_path"]
+    zst_p = compress_file_zstd(raw_bin)
+    restored_p = decompress_file_zstd(zst_p, sidecar_dir / "restored.bin")
+    assert restored_p.read_bytes() == raw_bin.read_bytes()
+
+    # Verify CLI --dry-run works across stages 1-4 + grpo
+    tok_dir = tmp_path / "tok"
+    tok_dir.mkdir()
+    monkeypatch.setattr(qna, "_load_qna_tokenizer", lambda _p: tok)
+    for st in ("stage1", "stage2", "stage3", "stage4", "grpo"):
+        rc = qna.main(
+            [
+                "--stage",
+                st,
+                "--tokenizer-dir",
+                str(tok_dir),
+                "--output-dir",
+                str(tmp_path / f"dry_{st}"),
+                "--shard-tokens",
+                "512",
+                "--dry-run",
+            ]
+        )
+        assert rc == 0

@@ -1,0 +1,64 @@
+stage: stage1
+name: qna_stage1_21b
+target_tokens: 21000000000
+sequence_length: 2048
+shard_tokens: 50000000
+token_dtype: uint32
+language: en
+
+filters:
+  strip_boilerplate: true
+  min_chars: 150
+  min_code_chars: 60
+  max_chars: 50000
+  max_dup_line_ratio: 0.50
+  max_rep_5gram_ratio: 0.30
+  min_english_score: 0.80
+  max_code_line_len: 500
+  min_code_alnum_ratio: 0.20
+  check_python_syntax: true
+
+sources:
+  - name: finepdfs_dclm_fineweb
+    repo_id: "HuggingFaceFW/finepdfs_edu_50BT-dclm_30BT-fineweb_edu_20BT-shuffled"
+    weight: 0.65
+    text_columns: ["text", "content"]
+  - name: finephrase
+    repo_id: "HuggingFaceFW/finephrase"
+    config: "all"
+    weight: 0.15
+    text_columns: ["text", "phrase", "content"]
+  - name: starcoder_python
+    repo_id: "bigcode/starcoderdata"
+    data_dir: "python"
+    weight: 0.07
+    gated: true
+    is_code: true
+    is_python: true
+    text_columns: ["content", "text"]
+  - name: starcoder_markdown
+    repo_id: "bigcode/starcoderdata"
+    data_dir: "markdown"
+    weight: 0.03
+    gated: true
+    is_code: true
+    text_columns: ["content", "text"]
+  - name: starcoder_sql
+    repo_id: "bigcode/starcoderdata"
+    data_dir: "sql"
+    weight: 0.01
+    gated: true
+    is_code: true
+    text_columns: ["content", "text"]
+  - name: starcoder_javascript
+    repo_id: "bigcode/starcoderdata"
+    data_dir: "javascript"
+    weight: 0.01
+    gated: true
+    is_code: true
+    text_columns: ["content", "text"]
+  - name: finemath_3plus
+    repo_id: "HuggingFaceTB/finemath"
+    config: "finemath-3plus"
+    weight: 0.08
+    text_columns: ["text", "content"]

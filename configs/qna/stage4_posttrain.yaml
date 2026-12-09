@@ -1,0 +1,10 @@
+stage: stage4
+name: qna_stage4_posttrain
+decontaminate_eval: true
+dedup_prompts: true
+eval_benchmark: "benchmarks/qna_eval_100.json"
+preference_output_file: "stage4_preferences.jsonl"
+grpo_output_file: "grpo_prompts.jsonl"
+
+smoltalk2_preference_allowlist:
+  - llama_3.1_tulu_3_8b_preference_mixture_no_think
