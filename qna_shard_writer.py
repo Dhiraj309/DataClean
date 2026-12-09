@@ -304,6 +304,7 @@ def pack_token_documents_to_shards(
     stage: str = "stage1",
     start_shard_index: int = 0,
     flush_every_shards: int | None = None,
+    flush_interval_seconds: float | None = None,
     on_shard_batch: Callable[[list[Path], int, int, int], None] | None = None,
 ) -> PackedShardSummary:
     """Pack token (and optional TokenSidecar) documents into checksummed explicit_v1 shards."""
@@ -315,6 +316,8 @@ def pack_token_documents_to_shards(
         raise ValueError("start_shard_index must be >= 0.")
     if flush_every_shards is not None and flush_every_shards < 1:
         raise ValueError("flush_every_shards must be >= 1.")
+    if flush_interval_seconds is not None and flush_interval_seconds < 0:
+        raise ValueError("flush_interval_seconds must be >= 0.")
 
     root = Path(output_dir).expanduser().resolve()
     root.mkdir(parents=True, exist_ok=True)
@@ -330,10 +333,13 @@ def pack_token_documents_to_shards(
     total_documents = 0
     manifests: list[Path] = []
     pending_batch: list[Path] = []
+    last_emit_time = time.monotonic()
 
     def _emit_batch() -> None:
+        nonlocal last_emit_time
         if on_shard_batch is not None and pending_batch:
             on_shard_batch(list(pending_batch), shard_index, total_tokens, total_documents)
+            last_emit_time = time.monotonic()
         pending_batch.clear()
 
     def _flush() -> None:
@@ -356,7 +362,13 @@ def pack_token_documents_to_shards(
         shard_masks.clear()
         shard_token_count = 0
         shard_index += 1
-        if flush_every_shards is not None and len(pending_batch) >= flush_every_shards:
+        count_hit = flush_every_shards is not None and len(pending_batch) >= flush_every_shards
+        time_hit = (
+            flush_interval_seconds is not None
+            and flush_interval_seconds > 0
+            and (time.monotonic() - last_emit_time) >= flush_interval_seconds
+        )
+        if count_hit or time_hit:
             _emit_batch()
 
     for doc in token_documents:
@@ -455,7 +467,14 @@ def collect_shard_files(manifest_paths: Sequence[Path]) -> list[Path]:
     return files
 
 
-def compress_file_zstd(src: str | Path, dst: str | Path | None = None, *, remove_source: bool = False) -> Path:
+def compress_file_zstd(
+    src: str | Path,
+    dst: str | Path | None = None,
+    *,
+    level: int = 3,
+    threads: int = -1,
+    remove_source: bool = False,
+) -> Path:
     src_path = Path(src).expanduser().resolve()
     if not src_path.is_file():
         raise FileNotFoundError(f"Source file for zstd compression missing: {src_path}")
@@ -467,21 +486,12 @@ def compress_file_zstd(src: str | Path, dst: str | Path | None = None, *, remove
     dst_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = dst_path.with_name(f".{dst_path.name}.tmp.{os.getpid()}")
 
-    zstd_bin = shutil.which("zstd")
-    if zstd_bin is not None:
-        try:
-            subprocess.run(
-                [zstd_bin, "-q", "-f", "-T0", "-o", str(tmp_path), str(src_path)],
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-        except subprocess.CalledProcessError:
-            subprocess.run([zstd_bin, "-q", "-f", "-o", str(tmp_path), str(src_path)], check=True)
-    else:
-        cctx = zstd.ZstdCompressor(level=3)
-        with src_path.open("rb") as fin, tmp_path.open("wb") as fout:
-            cctx.copy_stream(fin, fout)
+    try:
+        cctx = zstd.ZstdCompressor(level=int(level), threads=int(threads))
+    except Exception:
+        cctx = zstd.ZstdCompressor(level=int(level))
+    with src_path.open("rb") as fin, tmp_path.open("wb") as fout:
+        cctx.copy_stream(fin, fout)
     os.replace(tmp_path, dst_path)
     if remove_source and src_path.exists() and src_path != dst_path:
         src_path.unlink()
@@ -567,6 +577,131 @@ def _commit_with_backoff(api: Any, *, repo_id: str, operations: list[Any], commi
             time.sleep(delay)
 
 
+def default_remote_cursor_path(path_prefix: str | None, stage: str = "stage1") -> str:
+    slug = (path_prefix or stage or "stage1").strip("/").replace("/", "_")
+    return f"_state/{slug}_cursor.json"
+
+
+def _build_cumulative_manifest_payload(
+    committed_shards: Sequence[Mapping[str, Any]],
+    *,
+    stage: str,
+) -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "manifest_type": "packed_dataset_index",
+        "compatibility_profile": "explicit_v1",
+        "stage": stage,
+        "shard_count": len(committed_shards),
+        "total_tokens": sum(int(s.get("token_count", 0)) for s in committed_shards),
+        "total_documents": sum(
+            int(s.get("document_count") or (s.get("documents") or {}).get("document_count", 0))
+            for s in committed_shards
+        ),
+        "shards": list(committed_shards),
+    }
+
+
+def load_hf_resume_state(
+    hf_repo: str,
+    *,
+    path_prefix: str | None = None,
+    stage: str = "stage1",
+    hf_token: str | None = None,
+    cache_dir: str | Path | None = None,
+    hf_api: Any = None,
+) -> dict[str, Any]:
+    """Fetch _state/<prefix>_cursor.json and reconcile against HF Hub manifest.json/shards."""
+    from huggingface_hub import HfApi, hf_hub_download
+
+    enable_hf_xet()
+    token = hf_token.strip() if hf_token and hf_token.strip() else (os.environ.get("HF_TOKEN") or None)
+    api = hf_api if hf_api is not None else HfApi(token=token)
+    prefix = path_prefix.strip("/") if path_prefix else ""
+    remote_cursor = default_remote_cursor_path(prefix, stage)
+    manifest_in_repo = f"{prefix}/manifest.json" if prefix else "manifest.json"
+
+    cursor_payload: dict[str, Any] = {}
+    manifest_payload: dict[str, Any] = {}
+    repo_files: list[str] = []
+
+    with tempfile.TemporaryDirectory(prefix="qna_hf_resume_") as tmp_dir:
+        dl_cache = str(Path(cache_dir).expanduser()) if cache_dir is not None else tmp_dir
+        if hasattr(api, "list_repo_files"):
+            try:
+                repo_files = list(api.list_repo_files(repo_id=hf_repo, repo_type="dataset"))
+            except Exception:
+                repo_files = []
+
+        def _download_json(repo_path: str) -> dict[str, Any]:
+            if hasattr(api, "download_json"):
+                return dict(api.download_json(repo_path) or {})
+            try:
+                local = hf_hub_download(
+                    repo_id=hf_repo,
+                    repo_type="dataset",
+                    filename=repo_path,
+                    cache_dir=dl_cache,
+                    token=token,
+                )
+                return json.loads(Path(local).read_text(encoding="utf-8"))
+            except Exception:
+                return {}
+
+        if not repo_files or remote_cursor in repo_files:
+            cursor_payload = _download_json(remote_cursor)
+        if not repo_files or manifest_in_repo in repo_files:
+            manifest_payload = _download_json(manifest_in_repo)
+
+    committed_shards: list[dict[str, Any]] = list(
+        cursor_payload.get("committed_shards")
+        or manifest_payload.get("shards")
+        or []
+    )
+    max_shard_idx = -1
+    for entry in committed_shards:
+        sid = str(entry.get("shard_id", ""))
+        m = re.search(r"_(\d+)\Z", sid)
+        if m:
+            max_shard_idx = max(max_shard_idx, int(m.group(1)))
+
+    # Also reconcile against any *.manifest.json files present on HF Hub
+    prefix_dot = f"{prefix}/" if prefix else ""
+    for rf in repo_files:
+        if rf.startswith(prefix_dot) and rf.endswith(".manifest.json"):
+            m = re.search(r"_(\d+)\.manifest\.json\Z", rf)
+            if m:
+                max_shard_idx = max(max_shard_idx, int(m.group(1)))
+
+    next_shard = max(
+        int(cursor_payload.get("next_shard_index", cursor_payload.get("next_shard", 0))),
+        max_shard_idx + 1,
+    )
+    total_tokens = max(
+        int(cursor_payload.get("total_tokens", 0)),
+        int(manifest_payload.get("total_tokens", 0)),
+        sum(int(s.get("token_count", 0)) for s in committed_shards),
+    )
+    total_docs = max(
+        int(cursor_payload.get("total_documents", cursor_payload.get("total_docs", 0))),
+        int(manifest_payload.get("total_documents", 0)),
+    )
+    if cache_dir is not None:
+        cleanup_hf_cache([cache_dir])
+
+    return {
+        "next_shard_index": next_shard,
+        "total_tokens": total_tokens,
+        "total_documents": total_docs,
+        "seen_documents": int(cursor_payload.get("seen_documents", 0)),
+        "raw_documents_consumed": int(cursor_payload.get("raw_documents_consumed", 0)),
+        "source_offsets": dict(cursor_payload.get("source_offsets") or {}),
+        "rng_state": cursor_payload.get("rng_state"),
+        "committed_shards": committed_shards,
+        "remote_cursor_path": remote_cursor,
+    }
+
+
 def upload_and_prune_shard_batch(
     manifest_paths: Sequence[Path],
     *,
@@ -576,38 +711,108 @@ def upload_and_prune_shard_batch(
     hf_private: bool = True,
     prune_local: bool = True,
     compress: str = "none",
+    zstd_level: int = 3,
     cursor_path: str | Path | None = None,
+    remote_cursor_path: str | None = None,
+    stage: str = "stage1",
     next_shard_index: int = 0,
     total_tokens: int = 0,
     total_documents: int = 0,
     seen_documents: int = 0,
     raw_documents_consumed: int = 0,
+    source_offsets: Mapping[str, int] | None = None,
+    rng_state: Any = None,
+    committed_shards: list[dict[str, Any]] | None = None,
     hf_api: Any = None,
     cache_dir: str | Path | None = None,
 ) -> list[Path]:
-    """Upload a flushed batch of shards (optionally zstd-compressed) via hf_xet, prune local files, and save cursor."""
+    """Upload a flushed batch of shards (with cumulative manifest.json + _state cursor), prune local files."""
     if compress not in {"none", "zstd"}:
         raise ValueError(f"Unsupported compression {compress!r}; expected 'none' or 'zstd'.")
     if hf_upload_repo:
         enable_hf_xet()
 
     files = collect_shard_files(manifest_paths)
-    upload_files: list[Path] = []
-    temp_compressed: list[Path] = []
+    batch_shard_entries: list[dict[str, Any]] = []
+    for mpath in manifest_paths:
+        mp = Path(mpath)
+        if mp.is_file():
+            batch_shard_entries.append(json.loads(mp.read_text(encoding="utf-8")))
+
+    if committed_shards is not None:
+        existing_ids = {str(s.get("shard_id")) for s in committed_shards}
+        for entry in batch_shard_entries:
+            if str(entry.get("shard_id")) not in existing_ids:
+                committed_shards.append(entry)
+                existing_ids.add(str(entry.get("shard_id")))
+        all_shards = committed_shards
+    else:
+        all_shards = batch_shard_entries
+
+    cursor_payload: dict[str, Any] = {
+        "next_shard": int(next_shard_index),
+        "next_shard_index": int(next_shard_index),
+        "total_tokens": int(total_tokens),
+        "total_docs": int(total_documents),
+        "total_documents": int(total_documents),
+        "seen_documents": int(seen_documents),
+        "raw_documents_consumed": int(raw_documents_consumed),
+        "source_offsets": dict(source_offsets or {}),
+        "rng_state": rng_state,
+        "committed_shards": [
+            {
+                "shard_id": s.get("shard_id"),
+                "data_path": s.get("data_path"),
+                "sha256": s.get("sha256"),
+                "token_count": s.get("token_count"),
+                "document_count": int(
+                    s.get("document_count") or (s.get("documents") or {}).get("document_count", 0)
+                ),
+            }
+            for s in all_shards
+        ],
+    }
+
+    upload_pairs: list[tuple[Path, str]] = []
+    temp_artifacts: list[Path] = []
     try:
+        prefix = hf_path_prefix.strip("/") if hf_path_prefix else ""
         if compress == "zstd" and hf_upload_repo:
             for fpath in files:
                 if fpath.suffix == ".json" or fpath.name.endswith(".manifest.json"):
-                    upload_files.append(fpath)
+                    repo_rel = f"{prefix}/{fpath.name}" if prefix else fpath.name
+                    upload_pairs.append((fpath, repo_rel))
                 else:
-                    zst_path = compress_file_zstd(fpath)
-                    temp_compressed.append(zst_path)
-                    upload_files.append(zst_path)
+                    zst_path = compress_file_zstd(fpath, level=zstd_level)
+                    temp_artifacts.append(zst_path)
+                    repo_rel = f"{prefix}/{zst_path.name}" if prefix else zst_path.name
+                    upload_pairs.append((zst_path, repo_rel))
         else:
-            upload_files = list(files)
+            for fpath in files:
+                repo_rel = f"{prefix}/{fpath.name}" if prefix else fpath.name
+                upload_pairs.append((fpath, repo_rel))
 
         if hf_upload_repo:
-            prefix = hf_path_prefix.strip("/") if hf_path_prefix else ""
+            meta_dir = Path(manifest_paths[0]).parent if manifest_paths else Path(tempfile.gettempdir())
+            cum_manifest_path = meta_dir / f".cumulative_manifest_{os.getpid()}.json"
+            cum_manifest_path.write_text(
+                json.dumps(_build_cumulative_manifest_payload(all_shards, stage=stage), indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+            temp_artifacts.append(cum_manifest_path)
+            upload_pairs.append(
+                (cum_manifest_path, f"{prefix}/manifest.json" if prefix else "manifest.json")
+            )
+
+            r_cursor_rel = remote_cursor_path or default_remote_cursor_path(prefix, stage)
+            r_cursor_tmp = meta_dir / f".remote_cursor_{os.getpid()}.json"
+            r_cursor_tmp.write_text(
+                json.dumps(cursor_payload, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+            temp_artifacts.append(r_cursor_tmp)
+            upload_pairs.append((r_cursor_tmp, r_cursor_rel))
+
             if hf_api is None:
                 from huggingface_hub import CommitOperationAdd, HfApi
 
@@ -620,11 +825,8 @@ def upload_and_prune_shard_batch(
                     exist_ok=True,
                 )
                 ops = [
-                    CommitOperationAdd(
-                        path_in_repo=f"{prefix}/{fpath.name}" if prefix else fpath.name,
-                        path_or_fileobj=str(fpath),
-                    )
-                    for fpath in upload_files
+                    CommitOperationAdd(path_in_repo=repo_rel, path_or_fileobj=str(fpath))
+                    for fpath, repo_rel in upload_pairs
                 ]
                 if ops:
                     _commit_with_backoff(
@@ -634,19 +836,33 @@ def upload_and_prune_shard_batch(
                         commit_message=f"Add shard batch ending before index {next_shard_index:05d}",
                         token=token,
                     )
+            elif hasattr(hf_api, "create_commit"):
+                from huggingface_hub import CommitOperationAdd
+
+                ops = [
+                    CommitOperationAdd(path_in_repo=repo_rel, path_or_fileobj=str(fpath))
+                    for fpath, repo_rel in upload_pairs
+                ]
+                if ops:
+                    _commit_with_backoff(
+                        hf_api,
+                        repo_id=hf_upload_repo,
+                        operations=ops,
+                        commit_message=f"Add shard batch ending before index {next_shard_index:05d}",
+                        token=hf_token,
+                    )
             else:
-                for fpath in upload_files:
-                    path_in_repo = f"{prefix}/{fpath.name}" if prefix else fpath.name
+                for fpath, repo_rel in upload_pairs:
                     hf_api.upload_file(
                         path_or_fileobj=str(fpath),
-                        path_in_repo=path_in_repo,
+                        path_in_repo=repo_rel,
                         repo_id=hf_upload_repo,
                         repo_type="dataset",
                     )
     finally:
-        for zst_path in temp_compressed:
-            if zst_path.exists():
-                zst_path.unlink(missing_ok=True)
+        for tmp_path in temp_artifacts:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
 
     pruned: list[Path] = []
     if prune_local:
@@ -659,16 +875,7 @@ def upload_and_prune_shard_batch(
         cleanup_hf_cache([cache_dir])
 
     if cursor_path is not None:
-        save_pack_cursor(
-            cursor_path,
-            {
-                "next_shard_index": int(next_shard_index),
-                "total_tokens": int(total_tokens),
-                "total_documents": int(total_documents),
-                "seen_documents": int(seen_documents),
-                "raw_documents_consumed": int(raw_documents_consumed),
-            },
-        )
+        save_pack_cursor(cursor_path, cursor_payload)
     return pruned
 
 
