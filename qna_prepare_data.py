@@ -19,13 +19,18 @@ os.environ.setdefault("HF_DATASETS_DISABLE_PROGRESS_BARS", "1")
 os.environ.setdefault("TRANSFORMERS_VERBOSITY", "error")
 
 import argparse
+from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 import json
 import logging
 from pathlib import Path
+import queue
 import random
+import shutil
 import sys
+import threading
 from typing import Any
 
 for _noisy in ("httpx", "httpcore", "huggingface_hub", "datasets", "fsspec", "urllib3", "transformers"):
@@ -47,6 +52,7 @@ from qna_scrubber import (
     is_python_source,
 )
 from qna_shard_writer import (
+    AsyncShardBatchUploader,
     PackedShardSummary,
     enable_hf_xet,
     load_pack_cursor,
@@ -57,6 +63,11 @@ from qna_shard_writer import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parent
+
+
+def default_worker_count() -> int:
+    """Default worker count reserving 2 cores for stream prefetch & async upload."""
+    return max(1, min((os.cpu_count() or 2) - 2, 22))
 
 # Reserved Q&A special tokens matching TrainLM/src/trainlm/qna/tokenizer.py
 PAD_TOKEN = "<|pad|>"
@@ -618,6 +629,324 @@ def stream_weighted_corpus(
         yield text
 
 
+_WORKER_STATE: dict[str, Any] = {}
+
+
+def _init_qna_worker(
+    tokenizer_dir: str,
+    specs: tuple[CorpusSourceSpec, ...],
+    enable_quality_filters: bool,
+    decontaminate_eval: bool,
+    eval_path: str | None,
+    eos_id: int,
+) -> None:
+    os.environ["TOKENIZERS_PARALLELISM"] = "false"
+    os.environ["RAYON_NUM_THREADS"] = "1"
+    from transformers import AutoTokenizer
+
+    tok = AutoTokenizer.from_pretrained(tokenizer_dir)
+    eval_ngrams, exact_prompts = (
+        build_eval_13gram_index(eval_path) if decontaminate_eval else (set(), set())
+    )
+    _WORKER_STATE.clear()
+    _WORKER_STATE.update(
+        {
+            "tokenizer": tok,
+            "specs": specs,
+            "enable_quality_filters": bool(enable_quality_filters),
+            "decontaminate_eval": bool(decontaminate_eval),
+            "eval_ngrams": eval_ngrams,
+            "exact_prompts": exact_prompts,
+            "eos_id": int(eos_id),
+        }
+    )
+
+
+def _batch_tokenize_texts(
+    texts: list[str],
+    tokenizer: Any,
+    eos_id: int,
+) -> list[list[int]]:
+    if not texts:
+        return []
+    if callable(tokenizer):
+        encoded = tokenizer(texts, add_special_tokens=False, truncation=False)
+        input_ids_batch = encoded["input_ids"]
+    else:
+        input_ids_batch = [tokenizer.encode(t, add_special_tokens=False) for t in texts]
+    docs: list[list[int]] = []
+    for raw_ids in input_ids_batch:
+        ids = [int(t) for t in raw_ids]
+        if not ids:
+            continue
+        if ids[-1] != eos_id:
+            ids.append(eos_id)
+        docs.append(ids)
+    return docs
+
+
+def _worker_scrub_and_tokenize_batch(
+    payload: tuple[list[tuple[int, dict[str, Any]]], int],
+) -> tuple[list[list[int]], int, int]:
+    batch_items, batch_raw_end = payload
+    tok = _WORKER_STATE["tokenizer"]
+    specs: tuple[CorpusSourceSpec, ...] = _WORKER_STATE["specs"]
+    enable_quality_filters: bool = _WORKER_STATE["enable_quality_filters"]
+    decontaminate_eval: bool = _WORKER_STATE["decontaminate_eval"]
+    eval_ngrams = _WORKER_STATE["eval_ngrams"]
+    exact_prompts = _WORKER_STATE["exact_prompts"]
+    eos_id: int = _WORKER_STATE["eos_id"]
+
+    valid_texts: list[str] = []
+    for spec_idx, row in batch_items:
+        text = _extract_and_filter_row(
+            row,
+            specs[spec_idx],
+            tokenizer=tok,
+            enable_quality_filters=enable_quality_filters,
+        )
+        if not text:
+            continue
+        if decontaminate_eval and has_ngram_overlap(
+            text, eval_ngrams, exact_prompts=exact_prompts
+        ):
+            continue
+        valid_texts.append(text)
+
+    token_docs = _batch_tokenize_texts(valid_texts, tok, eos_id)
+    return token_docs, len(valid_texts), batch_raw_end
+
+
+def _iter_weighted_raw_batches(
+    sources: Sequence[CorpusSourceSpec],
+    *,
+    batch_size: int = 1024,
+    raw_skip_documents: int = 0,
+    seed: int = 42,
+    hf_token: str | None = None,
+    loader_fn: Callable[..., Any] | None = None,
+) -> Iterator[tuple[list[tuple[int, dict[str, Any]]], int]]:
+    """Yield ([(spec_idx, raw_row_dict), ...], raw_consumed_at_end) batches."""
+    active: list[tuple[int, CorpusSourceSpec, Iterator[Mapping[str, Any]]]] = []
+    for spec_idx, spec in enumerate(sources):
+        if spec.weight <= 0:
+            continue
+        if (
+            spec.repo_id == SMOLTALK2_REPO
+            and loader_fn is None
+            and spec.config_name in {"Mid", "SFT", "Preference"}
+        ):
+            ds_iter = _open_smoltalk2_rows(
+                spec.config_name,
+                split=None if spec.split == "train" else spec.split,
+                hf_token=hf_token,
+            )
+            active.append((spec_idx, spec, ds_iter))
+        else:
+            ds = _open_streaming_dataset(spec, hf_token=hf_token, loader_fn=loader_fn)
+            active.append((spec_idx, spec, iter(ds)))
+
+    if not active:
+        return
+
+    rng = random.Random(int(seed))
+    raw_consumed = 0
+    missing_col_counts = [0] * len(active)
+    valid_per_source = [0] * len(active)
+    batch: list[tuple[int, dict[str, Any]]] = []
+    target_batch = max(1, int(batch_size))
+
+    while active:
+        weights = [spec.weight for _idx, spec, _it in active]
+        pos = rng.choices(range(len(active)), weights=weights, k=1)[0]
+        spec_idx, spec, it = active[pos]
+        try:
+            row = next(it)
+        except StopIteration:
+            active.pop(pos)
+            missing_col_counts.pop(pos)
+            valid_per_source.pop(pos)
+            continue
+
+        raw_consumed += 1
+        if raw_consumed <= int(raw_skip_documents):
+            continue
+        if not isinstance(row, Mapping):
+            continue
+        if not spec.format_messages and not any(col in row for col in spec.text_columns):
+            missing_col_counts[pos] += 1
+            if missing_col_counts[pos] >= 10 and valid_per_source[pos] == 0:
+                raise ValueError(
+                    f"Dataset {spec.repo_id!r} rows contain none of expected columns "
+                    f"{spec.text_columns}; observed keys: {sorted(row.keys())}."
+                )
+            continue
+
+        missing_col_counts[pos] = 0
+        valid_per_source[pos] += 1
+        batch.append((spec_idx, dict(row)))
+        if len(batch) >= target_batch:
+            yield batch, raw_consumed
+            batch = []
+
+    if batch:
+        yield batch, raw_consumed
+
+
+def stream_tokenized_documents_parallel(
+    sources: Sequence[CorpusSourceSpec],
+    *,
+    tokenizer: Any,
+    tokenizer_dir: str | Path | None,
+    eos_id: int,
+    workers: int = 1,
+    doc_batch_size: int = 1024,
+    max_total_documents: int | None = None,
+    skip_documents: int = 0,
+    raw_skip_documents: int = 0,
+    seed: int = 42,
+    hf_token: str | None = None,
+    loader_fn: Callable[..., Any] | None = None,
+    enable_quality_filters: bool = True,
+    decontaminate_eval: bool = False,
+    eval_path: str | Path | None = DEFAULT_EVAL_BENCHMARK_PATH,
+    on_document_seen: Callable[[int], None] | None = None,
+    on_raw_document_consumed: Callable[[int], None] | None = None,
+) -> Iterator[list[int]]:
+    """Prefetch HF stream batches asynchronously, scrub/tokenize across workers, and yield token docs."""
+    specs = tuple(sources)
+    if not specs:
+        return
+
+    prefetch_q: queue.Queue[tuple[list[tuple[int, dict[str, Any]]], int] | BaseException | None] = (
+        queue.Queue(maxsize=max(4, int(workers) * 2))
+    )
+    stop_event = threading.Event()
+
+    def _prefetch_loop() -> None:
+        try:
+            for item in _iter_weighted_raw_batches(
+                specs,
+                batch_size=doc_batch_size,
+                raw_skip_documents=raw_skip_documents,
+                seed=seed,
+                hf_token=hf_token,
+                loader_fn=loader_fn,
+            ):
+                if stop_event.is_set():
+                    break
+                while not stop_event.is_set():
+                    try:
+                        prefetch_q.put(item, timeout=0.2)
+                        break
+                    except queue.Full:
+                        continue
+        except BaseException as exc:
+            prefetch_q.put(exc)
+        finally:
+            prefetch_q.put(None)
+
+    prefetch_thread = threading.Thread(target=_prefetch_loop, name="qna-stream-prefetch", daemon=True)
+    prefetch_thread.start()
+
+    def _next_prefetched() -> tuple[list[tuple[int, dict[str, Any]]], int] | None:
+        item = prefetch_q.get()
+        if item is None:
+            return None
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+    seen_total = 0
+    emitted_total = 0
+    use_pool = int(workers) > 1 and tokenizer_dir is not None and Path(tokenizer_dir).is_dir()
+
+    try:
+        if use_pool:
+            max_inflight = max(2, int(workers) * 2)
+            with ProcessPoolExecutor(
+                max_workers=int(workers),
+                initializer=_init_qna_worker,
+                initargs=(
+                    str(Path(tokenizer_dir).expanduser().resolve()),
+                    specs,
+                    bool(enable_quality_filters),
+                    bool(decontaminate_eval),
+                    str(eval_path) if eval_path is not None else None,
+                    int(eos_id),
+                ),
+            ) as executor:
+                inflight: deque[Any] = deque()
+                eof = False
+                while not eof or inflight:
+                    while not eof and len(inflight) < max_inflight:
+                        nxt = _next_prefetched()
+                        if nxt is None:
+                            eof = True
+                            break
+                        inflight.append(executor.submit(_worker_scrub_and_tokenize_batch, nxt))
+                    if not inflight:
+                        break
+                    token_docs, kept_count, batch_raw_end = inflight.popleft().result()
+                    if on_raw_document_consumed is not None:
+                        on_raw_document_consumed(batch_raw_end)
+                    for doc_ids in token_docs:
+                        seen_total += 1
+                        if on_document_seen is not None:
+                            on_document_seen(seen_total)
+                        if int(raw_skip_documents) == 0 and seen_total <= int(skip_documents):
+                            continue
+                        emitted_total += 1
+                        yield doc_ids
+                        if max_total_documents is not None and emitted_total >= int(max_total_documents):
+                            return
+        else:
+            eval_ngrams, exact_prompts = (
+                build_eval_13gram_index(eval_path) if decontaminate_eval else (set(), set())
+            )
+            while True:
+                nxt = _next_prefetched()
+                if nxt is None:
+                    break
+                batch_items, batch_raw_end = nxt
+                valid_texts: list[str] = []
+                for spec_idx, row in batch_items:
+                    text = _extract_and_filter_row(
+                        row,
+                        specs[spec_idx],
+                        tokenizer=tokenizer,
+                        enable_quality_filters=enable_quality_filters,
+                    )
+                    if not text:
+                        continue
+                    if decontaminate_eval and has_ngram_overlap(
+                        text, eval_ngrams, exact_prompts=exact_prompts
+                    ):
+                        continue
+                    valid_texts.append(text)
+                token_docs = _batch_tokenize_texts(valid_texts, tokenizer, eos_id)
+                if on_raw_document_consumed is not None:
+                    on_raw_document_consumed(batch_raw_end)
+                for doc_ids in token_docs:
+                    seen_total += 1
+                    if on_document_seen is not None:
+                        on_document_seen(seen_total)
+                    if int(raw_skip_documents) == 0 and seen_total <= int(skip_documents):
+                        continue
+                    emitted_total += 1
+                    yield doc_ids
+                    if max_total_documents is not None and emitted_total >= int(max_total_documents):
+                        return
+    finally:
+        stop_event.set()
+        while not prefetch_q.empty():
+            try:
+                prefetch_q.get_nowait()
+            except queue.Empty:
+                break
+        prefetch_thread.join(timeout=2.0)
+
+
 def build_builtin_stage2_traces() -> list[list[dict[str, str]]]:
     """Synthetic Stage 2 tool-delimiter seed traces matching TrainLM."""
     return [
@@ -728,6 +1057,7 @@ def encode_sft_trajectory(
     *,
     max_length: int = 4096,
     include_document_eos: bool = True,
+    skip_if_exceeds_max_length: bool = True,
 ) -> dict[str, list[int]] | None:
     """Encode Stage 3 SFT trajectory with strict TokenSidecar loss_mask invariants."""
     vocab = tokenizer.get_vocab()
@@ -788,9 +1118,12 @@ def encode_sft_trajectory(
     if include_document_eos:
         _append_masked([eos_id], prev_role == "assistant")
 
-    input_ids = input_ids[:max_length]
-    target_ids = target_ids[:max_length]
-    loss_mask = loss_mask[:max_length]
+    if len(input_ids) > max_length:
+        if skip_if_exceeds_max_length:
+            return None
+        input_ids = input_ids[:max_length]
+        target_ids = target_ids[:max_length]
+        loss_mask = loss_mask[:max_length]
     if not input_ids or sum(loss_mask[1:]) == 0:
         return None
     return {"input_ids": input_ids, "target_ids": target_ids, "loss_mask": loss_mask}
@@ -1012,6 +1345,47 @@ def export_grpo_prompts_jsonl(
     return target
 
 
+def _pull_hf_tokenizer(
+    repo_id: str,
+    *,
+    subpath: str = "tokenizer_32k",
+    target_dir: Path,
+    hf_token: str | None = None,
+) -> Path:
+    from huggingface_hub import snapshot_download
+
+    enable_hf_xet()
+    target_dir = target_dir.expanduser().resolve()
+    prefix = subpath.strip("/")
+    if (target_dir / "tokenizer.json").is_file():
+        return target_dir
+    if prefix and (target_dir / prefix / "tokenizer.json").is_file():
+        return target_dir / prefix
+
+    target_dir.mkdir(parents=True, exist_ok=True)
+    cache_dir = target_dir / ".hf_cache"
+    allow_patterns = [f"{prefix}/*"] if prefix else None
+    token = _resolve_hf_token(hf_token)
+    try:
+        snapshot_download(
+            repo_id=repo_id,
+            repo_type="dataset",
+            local_dir=str(target_dir),
+            cache_dir=str(cache_dir),
+            allow_patterns=allow_patterns,
+            token=token,
+        )
+    finally:
+        shutil.rmtree(cache_dir, ignore_errors=True)
+
+    resolved = target_dir / prefix if prefix and (target_dir / prefix).is_dir() else target_dir
+    if not (resolved / "tokenizer.json").is_file():
+        raise FileNotFoundError(
+            f"Pulled {repo_id!r} ({subpath!r}) into {target_dir}, but tokenizer.json was not found."
+        )
+    return resolved
+
+
 def _load_qna_tokenizer(tokenizer_dir: str | Path) -> Any:
     from transformers import AutoTokenizer
 
@@ -1033,6 +1407,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         choices=("stage1", "stage2", "stage3", "stage4", "grpo"),
     )
     parser.add_argument("--tokenizer-dir", default=None)
+    parser.add_argument("--tokenizer-hf-repo", default=None)
+    parser.add_argument("--tokenizer-hf-subpath", default="tokenizer_32k")
     parser.add_argument("--vocab-size", type=int, default=None)
     parser.add_argument("--token-dtype", default="uint32", choices=("uint32", "uint16"))
     parser.add_argument("--output-dir", required=True)
@@ -1044,6 +1420,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--max-conversations", type=int, default=50_000)
     parser.add_argument("--max-mid-tokens", type=int, default=3800)
     parser.add_argument("--max-sft-tokens", type=int, default=4096)
+    parser.add_argument("--allow-sft-truncation", action="store_true")
+    parser.add_argument("--workers", type=int, default=None)
+    parser.add_argument("--doc-batch-size", type=int, default=1024)
     parser.add_argument(
         "--math-source",
         "--stage2-math-source",
@@ -1157,10 +1536,32 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[qna-data:stage4] pairs={len(pairs)} -> {target}", flush=True)
         return 0
 
-    if not args.tokenizer_dir:
-        raise ValueError("--tokenizer-dir is required for stage1/stage2/stage3.")
-    tokenizer = _load_qna_tokenizer(args.tokenizer_dir)
+    resolved_tok_dir: Path | None = None
+    if args.tokenizer_dir is not None:
+        cand = Path(args.tokenizer_dir).expanduser().resolve()
+        if cand.is_dir() or args.tokenizer_hf_repo is None:
+            resolved_tok_dir = cand
+        else:
+            resolved_tok_dir = _pull_hf_tokenizer(
+                args.tokenizer_hf_repo,
+                subpath=args.tokenizer_hf_subpath,
+                target_dir=cand,
+                hf_token=args.hf_token,
+            )
+    elif args.tokenizer_hf_repo is not None:
+        resolved_tok_dir = _pull_hf_tokenizer(
+            args.tokenizer_hf_repo,
+            subpath=args.tokenizer_hf_subpath,
+            target_dir=Path(args.output_dir).expanduser().resolve() / ".qna_tokenizer",
+            hf_token=args.hf_token,
+        )
+    else:
+        raise ValueError("Either --tokenizer-dir or --tokenizer-hf-repo is required for stage1/stage2/stage3.")
+
+    tokenizer = _load_qna_tokenizer(resolved_tok_dir)
     vocab_size = int(args.vocab_size if args.vocab_size is not None else len(tokenizer))
+    workers = 1 if args.dry_run else int(args.workers if args.workers is not None else default_worker_count())
+    doc_batch_size = max(1, int(args.doc_batch_size))
 
     cursor_path = (
         Path(args.cursor_file).expanduser().resolve()
@@ -1202,7 +1603,7 @@ def main(argv: list[str] | None = None) -> int:
     def _on_raw(count: int) -> None:
         progress["latest_raw"] = int(count)
 
-    def _track_committed(stream_iter: Iterable[str]) -> Iterator[str]:
+    def _track_committed(stream_iter: Iterable[Any]) -> Iterator[Any]:
         it = iter(stream_iter)
         while True:
             progress["committed_seen"] = progress["latest_seen"]
@@ -1215,9 +1616,13 @@ def main(argv: list[str] | None = None) -> int:
                 return
             yield item
 
+    use_batch_callback = bool(args.flush_every_shards or args.hf_upload_repo)
+    uploader = AsyncShardBatchUploader(maxsize=1) if use_batch_callback else None
+
     def _on_batch(manifest_paths: list[Path], next_idx: int, batch_tokens: int, batch_docs: int) -> None:
-        upload_and_prune_shard_batch(
-            manifest_paths,
+        assert uploader is not None
+        uploader.submit(
+            manifest_paths=manifest_paths,
             hf_upload_repo=args.hf_upload_repo,
             hf_path_prefix=args.hf_path_prefix,
             hf_token=args.hf_token,
@@ -1236,13 +1641,14 @@ def main(argv: list[str] | None = None) -> int:
     eos_id = int(tokenizer.eos_token_id)
 
     def _texts_to_docs(texts: Iterable[str]) -> Iterator[list[int]]:
+        buf: list[str] = []
         for txt in texts:
-            ids = [int(t) for t in tokenizer.encode(txt, add_special_tokens=False)]
-            if not ids:
-                continue
-            if ids[-1] != eos_id:
-                ids.append(eos_id)
-            yield ids
+            buf.append(txt)
+            if len(buf) >= doc_batch_size:
+                yield from _batch_tokenize_texts(buf, tokenizer, eos_id)
+                buf.clear()
+        if buf:
+            yield from _batch_tokenize_texts(buf, tokenizer, eos_id)
 
     effective_max_docs = (
         args.max_docs_per_source
@@ -1250,140 +1656,163 @@ def main(argv: list[str] | None = None) -> int:
         else (None if args.max_total_tokens is not None else 100_000)
     )
 
-    if args.stage == "stage1":
-        if args.dry_run:
-            texts: Iterable[str] = [
-                "Transformers use multi-head self-attention and RMSNorm for sequence modeling.",
-                "Python counts characters reliably inside isolated subprocess sandboxes.",
-                "Packed binary shards preserve EOS document boundaries via uint64 offsets.",
-            ] * 16
-        else:
-            sources = build_stage1_21b_sources(include_starcoder=not args.no_starcoder)
-            texts = _track_committed(
-                stream_weighted_corpus(
-                    sources,
-                    max_total_documents=effective_max_docs,
-                    skip_documents=0 if raw_skip > 0 else skip_docs,
-                    raw_skip_documents=raw_skip,
-                    seed=args.seed,
-                    hf_token=args.hf_token,
-                    enable_quality_filters=args.enable_quality_filters,
-                    decontaminate_eval=False,
-                    on_document_seen=_on_seen,
-                    on_raw_document_consumed=_on_raw,
+    try:
+        if args.stage == "stage1":
+            if args.dry_run:
+                dry_texts: Iterable[str] = [
+                    "Transformers use multi-head self-attention and RMSNorm for sequence modeling.",
+                    "Python counts characters reliably inside isolated subprocess sandboxes.",
+                    "Packed binary shards preserve EOS document boundaries via uint64 offsets.",
+                ] * 16
+                token_docs_iter: Iterable[list[int]] = _texts_to_docs(dry_texts)
+            else:
+                sources = build_stage1_21b_sources(include_starcoder=not args.no_starcoder)
+                token_docs_iter = _track_committed(
+                    stream_tokenized_documents_parallel(
+                        sources,
+                        tokenizer=tokenizer,
+                        tokenizer_dir=resolved_tok_dir,
+                        eos_id=eos_id,
+                        workers=workers,
+                        doc_batch_size=doc_batch_size,
+                        max_total_documents=effective_max_docs,
+                        skip_documents=0 if raw_skip > 0 else skip_docs,
+                        raw_skip_documents=raw_skip,
+                        seed=args.seed,
+                        hf_token=args.hf_token,
+                        enable_quality_filters=args.enable_quality_filters,
+                        decontaminate_eval=False,
+                        on_document_seen=_on_seen,
+                        on_raw_document_consumed=_on_raw,
+                    )
                 )
+            summary: PackedShardSummary = pack_token_documents_to_shards(
+                token_docs_iter,
+                args.output_dir,
+                vocab_size=vocab_size,
+                token_dtype=args.token_dtype,
+                shard_prefix=args.shard_prefix or "stage1",
+                shard_tokens=args.shard_tokens,
+                max_total_tokens=remaining_tokens,
+                stage="stage1",
+                start_shard_index=start_shard_idx,
+                flush_every_shards=args.flush_every_shards,
+                on_shard_batch=_on_batch if use_batch_callback else None,
             )
-        summary: PackedShardSummary = pack_token_documents_to_shards(
-            _texts_to_docs(texts),
-            args.output_dir,
-            vocab_size=vocab_size,
-            token_dtype=args.token_dtype,
-            shard_prefix=args.shard_prefix or "stage1",
-            shard_tokens=args.shard_tokens,
-            max_total_tokens=remaining_tokens,
-            stage="stage1",
-            start_shard_index=start_shard_idx,
-            flush_every_shards=args.flush_every_shards,
-            on_shard_batch=_on_batch if (args.flush_every_shards or args.hf_upload_repo) else None,
-        )
-    elif args.stage == "stage2":
-        if args.dry_run:
-            docs: Iterable[str] = [
-                format_stage2_conversation(t, include_eos=True)
-                for t in build_builtin_stage2_traces() * 8
-            ]
+        elif args.stage == "stage2":
+            if args.dry_run:
+                docs: Iterable[str] = [
+                    format_stage2_conversation(t, include_eos=True)
+                    for t in build_builtin_stage2_traces() * 8
+                ]
+                token_docs_iter = _texts_to_docs(docs)
+            else:
+                sources = build_stage2_4b_sources(
+                    include_starcoder=not args.no_starcoder,
+                    smoltalk2_split=args.smoltalk2_split,
+                    math_source=args.math_source,
+                    code_source=args.code_source,
+                    max_mid_tokens=args.max_mid_tokens,
+                )
+                token_docs_iter = _track_committed(
+                    stream_tokenized_documents_parallel(
+                        sources,
+                        tokenizer=tokenizer,
+                        tokenizer_dir=resolved_tok_dir,
+                        eos_id=eos_id,
+                        workers=workers,
+                        doc_batch_size=doc_batch_size,
+                        max_total_documents=(
+                            effective_max_docs
+                            if args.max_docs_per_source is not None
+                            else args.max_conversations
+                        ),
+                        skip_documents=0 if raw_skip > 0 else skip_docs,
+                        raw_skip_documents=raw_skip,
+                        seed=args.seed,
+                        hf_token=args.hf_token,
+                        enable_quality_filters=args.enable_quality_filters,
+                        decontaminate_eval=args.decontaminate_eval,
+                        eval_path=args.eval_benchmark,
+                        on_document_seen=_on_seen,
+                        on_raw_document_consumed=_on_raw,
+                    )
+                )
+            summary = pack_token_documents_to_shards(
+                token_docs_iter,
+                args.output_dir,
+                vocab_size=vocab_size,
+                token_dtype=args.token_dtype,
+                shard_prefix=args.shard_prefix or "stage2",
+                shard_tokens=args.shard_tokens,
+                max_total_tokens=remaining_tokens,
+                stage="stage2",
+                start_shard_index=start_shard_idx,
+                flush_every_shards=args.flush_every_shards,
+                on_shard_batch=_on_batch if use_batch_callback else None,
+            )
         else:
-            sources = build_stage2_4b_sources(
-                include_starcoder=not args.no_starcoder,
-                smoltalk2_split=args.smoltalk2_split,
-                math_source=args.math_source,
-                code_source=args.code_source,
-                max_mid_tokens=args.max_mid_tokens,
-            )
-            docs = _track_committed(
-                stream_weighted_corpus(
-                    sources,
-                    max_total_documents=(
-                        effective_max_docs if args.max_docs_per_source is not None else args.max_conversations
-                    ),
-                    skip_documents=0 if raw_skip > 0 else skip_docs,
-                    raw_skip_documents=raw_skip,
-                    seed=args.seed,
-                    hf_token=args.hf_token,
+            trajectories: Iterable[Sequence[Mapping[str, Any]]]
+            if args.use_smoltalk2_sft and not args.dry_run:
+                trajectories = stream_smoltalk2_sft_trajectories(
+                    split=args.smoltalk2_split,
+                    max_examples=args.max_conversations,
+                    max_tokens=args.max_sft_tokens,
+                    allow_non_english_or_think=args.allow_non_english_or_think,
+                    tool_mix_ratio=args.tool_mix_ratio,
                     tokenizer=tokenizer,
-                    enable_quality_filters=args.enable_quality_filters,
-                    decontaminate_eval=args.decontaminate_eval,
                     eval_path=args.eval_benchmark,
-                    on_document_seen=_on_seen,
-                    on_raw_document_consumed=_on_raw,
+                    hf_token=args.hf_token,
                 )
+            else:
+                trajectories = build_stage3_tool_and_abstention_trajectories(
+                    target_count=16 if args.dry_run else 64,
+                    eval_path=args.eval_benchmark,
+                    decontaminate=args.decontaminate_eval,
+                    seed=args.seed,
+                )
+            if not args.dry_run:
+                trajectories = deduplicate_and_decontaminate_sft(
+                    trajectories,
+                    eval_path=args.eval_benchmark,
+                    decontaminate=args.decontaminate_eval,
+                    deduplicate_prompts=args.dedup_prompts,
+                )
+            enc_in: list[list[int]] = []
+            enc_tgt: list[list[int]] = []
+            enc_msk: list[list[int]] = []
+            sft_max_len = min(int(args.seq_len), int(args.max_sft_tokens))
+            for turns in trajectories:
+                item = encode_sft_trajectory(
+                    turns,
+                    tokenizer,
+                    max_length=sft_max_len,
+                    skip_if_exceeds_max_length=not args.allow_sft_truncation,
+                )
+                if item is None:
+                    continue
+                enc_in.append(item["input_ids"])
+                enc_tgt.append(item["target_ids"])
+                enc_msk.append(item["loss_mask"])
+            summary = pack_token_documents_to_shards(
+                enc_in,
+                args.output_dir,
+                vocab_size=vocab_size,
+                token_dtype=args.token_dtype,
+                shard_prefix=args.shard_prefix or "stage3_sft",
+                shard_tokens=args.shard_tokens,
+                target_id_documents=enc_tgt,
+                loss_mask_documents=enc_msk,
+                stage="stage3",
+                start_shard_index=start_shard_idx,
+                flush_every_shards=args.flush_every_shards,
+                on_shard_batch=_on_batch if use_batch_callback else None,
             )
-        summary = pack_token_documents_to_shards(
-            _texts_to_docs(docs),
-            args.output_dir,
-            vocab_size=vocab_size,
-            token_dtype=args.token_dtype,
-            shard_prefix=args.shard_prefix or "stage2",
-            shard_tokens=args.shard_tokens,
-            max_total_tokens=remaining_tokens,
-            stage="stage2",
-            start_shard_index=start_shard_idx,
-            flush_every_shards=args.flush_every_shards,
-            on_shard_batch=_on_batch if (args.flush_every_shards or args.hf_upload_repo) else None,
-        )
-    else:
-        trajectories: Iterable[Sequence[Mapping[str, Any]]]
-        if args.use_smoltalk2_sft and not args.dry_run:
-            trajectories = stream_smoltalk2_sft_trajectories(
-                split=args.smoltalk2_split,
-                max_examples=args.max_conversations,
-                max_tokens=args.max_sft_tokens,
-                allow_non_english_or_think=args.allow_non_english_or_think,
-                tool_mix_ratio=args.tool_mix_ratio,
-                tokenizer=tokenizer,
-                eval_path=args.eval_benchmark,
-                hf_token=args.hf_token,
-            )
-        else:
-            trajectories = build_stage3_tool_and_abstention_trajectories(
-                target_count=16 if args.dry_run else 64,
-                eval_path=args.eval_benchmark,
-                decontaminate=args.decontaminate_eval,
-                seed=args.seed,
-            )
-        if not args.dry_run:
-            trajectories = deduplicate_and_decontaminate_sft(
-                trajectories,
-                eval_path=args.eval_benchmark,
-                decontaminate=args.decontaminate_eval,
-                deduplicate_prompts=args.dedup_prompts,
-            )
-        enc_in: list[list[int]] = []
-        enc_tgt: list[list[int]] = []
-        enc_msk: list[list[int]] = []
-        for turns in trajectories:
-            item = encode_sft_trajectory(turns, tokenizer, max_length=args.seq_len)
-            if item is None:
-                continue
-            enc_in.append(item["input_ids"])
-            enc_tgt.append(item["target_ids"])
-            enc_msk.append(item["loss_mask"])
-        summary = pack_token_documents_to_shards(
-            enc_in,
-            args.output_dir,
-            vocab_size=vocab_size,
-            token_dtype=args.token_dtype,
-            shard_prefix=args.shard_prefix or "stage3_sft",
-            shard_tokens=args.shard_tokens,
-            target_id_documents=enc_tgt,
-            loss_mask_documents=enc_msk,
-            stage="stage3",
-            start_shard_index=start_shard_idx,
-            flush_every_shards=args.flush_every_shards,
-            on_shard_batch=_on_batch if (args.flush_every_shards or args.hf_upload_repo) else None,
-        )
+    finally:
+        if uploader is not None:
+            uploader.close()
 
-    if cursor_path is not None and not (args.flush_every_shards or args.hf_upload_repo):
+    if cursor_path is not None and not use_batch_callback:
         save_pack_cursor(
             cursor_path,
             {

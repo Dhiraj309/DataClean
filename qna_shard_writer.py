@@ -2,7 +2,6 @@
 """Streaming TrainLM-compatible uint32/uint16 + TokenSidecar shard writer & HF Xet uploader."""
 from __future__ import annotations
 
-from array import array
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 import hashlib
@@ -13,11 +12,11 @@ import random
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 import time
 from typing import Any
 
+import numpy as np
 import zstandard as zstd
 
 _SHARD_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,96}\Z")
@@ -42,15 +41,25 @@ def enable_hf_xet() -> None:
     os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
 
 
-def _write_little_endian(stream: Any, values: list[int], *, typecode: str, digest: Any) -> None:
-    if not values:
+def _to_int64_array(values: Iterable[int], *, label: str) -> np.ndarray:
+    if isinstance(values, np.ndarray):
+        if values.dtype == np.bool_ or not np.issubdtype(values.dtype, np.integer):
+            raise TypeError(f"{label} must be ints.")
+        return values.astype(np.int64, copy=False).ravel()
+    seq = list(values)
+    if any(isinstance(v, bool) or not isinstance(v, (int, np.integer)) for v in seq):
+        raise TypeError(f"{label} must be ints.")
+    return np.asarray(seq, dtype=np.int64)
+
+
+def _flush_chunk(stream: Any, arrays: list[np.ndarray], *, dtype: np.dtype[Any], digest: Any) -> None:
+    if not arrays:
         return
-    block = array(typecode, values)
-    if sys.byteorder != "little" and block.itemsize > 1:
-        block.byteswap()
-    payload = block.tobytes()
+    combined = arrays[0] if len(arrays) == 1 else np.concatenate(arrays)
+    payload = np.ascontiguousarray(combined, dtype=dtype).tobytes()
     stream.write(payload)
     digest.update(payload)
+    arrays.clear()
 
 
 def write_packed_binary_shard(
@@ -75,10 +84,11 @@ def write_packed_binary_shard(
     if isinstance(flush_tokens, bool) or not isinstance(flush_tokens, int) or flush_tokens < 1:
         raise ValueError("flush_tokens must be a positive integer.")
 
-    token_typecode = "I" if token_dtype == "uint32" else "H"
-    item_bytes = 4 if token_dtype == "uint32" else 2
-    if array(token_typecode).itemsize != item_bytes or array("Q").itemsize != 8:
-        raise RuntimeError("Host platform lacks required fixed-width integer array sizes.")
+    np_token_dtype = np.dtype("<u4" if token_dtype == "uint32" else "<u2")
+    np_u64_dtype = np.dtype("<u8")
+    np_i64_dtype = np.dtype("<i8")
+    np_u8_dtype = np.dtype(np.uint8)
+    item_bytes = np_token_dtype.itemsize
 
     root = Path(output_dir).expanduser().resolve()
     root.mkdir(parents=True, exist_ok=True)
@@ -100,20 +110,23 @@ def write_packed_binary_shard(
         off_fd, tmp_off = _tmp(".u64.tmp")
         token_digest = hashlib.sha256()
         offsets_digest = hashlib.sha256()
-        token_buf: list[int] = []
-        offset_buf: list[int] = [0]
+        token_chunks: list[np.ndarray] = []
+        token_buf_len = 0
+        doc_lengths: list[int] = []
 
         tgt_fd: int | None = None
         tmp_tgt: Path | None = None
         tgt_digest = hashlib.sha256() if target_id_documents is not None else None
-        tgt_buf: list[int] = []
+        tgt_chunks: list[np.ndarray] = []
+        tgt_buf_len = 0
         if target_id_documents is not None:
             tgt_fd, tmp_tgt = _tmp(".target_ids.i64.tmp")
 
         mask_fd: int | None = None
         tmp_mask: Path | None = None
         mask_digest = hashlib.sha256() if loss_mask_documents is not None else None
-        mask_buf: list[int] = []
+        mask_chunks: list[np.ndarray] = []
+        mask_buf_len = 0
         if loss_mask_documents is not None:
             mask_fd, tmp_mask = _tmp(".loss_mask.u8.tmp")
 
@@ -134,76 +147,77 @@ def write_packed_binary_shard(
                 for doc in token_documents:
                     if isinstance(doc, (str, bytes, bytearray)):
                         raise TypeError("Each document must be an iterable of int token IDs.")
-                    tgt_doc = list(next(target_iter)) if target_iter is not None else None
-                    mask_doc = list(next(mask_iter)) if mask_iter is not None else None
-
-                    doc_len = 0
-                    for tok in doc:
-                        if isinstance(tok, bool) or not isinstance(tok, int):
-                            raise TypeError("Token IDs must be ints.")
-                        if not 0 <= tok < vocab_size:
-                            raise ValueError(f"Token ID {tok} outside [0, {vocab_size}).")
-                        token_buf.append(tok)
-                        token_count += 1
-                        doc_len += 1
-                        token_min = tok if token_min is None else min(token_min, tok)
-                        token_max = tok if token_max is None else max(token_max, tok)
-                        if len(token_buf) >= flush_tokens:
-                            _write_little_endian(
-                                data_stream, token_buf, typecode=token_typecode, digest=token_digest
-                            )
-                            token_buf.clear()
-
-                    if tgt_doc is not None:
-                        if len(tgt_doc) != doc_len:
-                            raise ValueError("target_ids document length mismatch.")
-                        assert tgt_stream is not None and tgt_digest is not None
-                        for t_val in tgt_doc:
-                            if t_val != -100 and not (0 <= t_val < vocab_size):
-                                raise ValueError(f"target_id {t_val} outside [-100, {vocab_size}).")
-                            tgt_buf.append(int(t_val))
-                            if len(tgt_buf) >= flush_tokens:
-                                _write_little_endian(
-                                    tgt_stream, tgt_buf, typecode="q", digest=tgt_digest
-                                )
-                                tgt_buf.clear()
-
-                    if mask_doc is not None:
-                        if len(mask_doc) != doc_len:
-                            raise ValueError("loss_mask document length mismatch.")
-                        assert mask_stream is not None and mask_digest is not None
-                        for m_val in mask_doc:
-                            if m_val not in (0, 1):
-                                raise ValueError(f"loss_mask values must be 0/1, got {m_val}.")
-                            mask_buf.append(int(m_val))
-                            if len(mask_buf) >= flush_tokens:
-                                _write_little_endian(
-                                    mask_stream, mask_buf, typecode="B", digest=mask_digest
-                                )
-                                mask_buf.clear()
-
+                    arr = _to_int64_array(doc, label="Token IDs")
+                    doc_len = int(arr.size)
                     if doc_len > 0:
-                        document_count += 1
-                        offset_buf.append(token_count)
-                        if len(offset_buf) >= flush_tokens:
-                            _write_little_endian(
-                                off_stream, offset_buf, typecode="Q", digest=offsets_digest
+                        arr_min = int(arr.min())
+                        arr_max = int(arr.max())
+                        if arr_min < 0 or arr_max >= vocab_size:
+                            raise ValueError(
+                                f"Token ID outside [0, {vocab_size}): min={arr_min}, max={arr_max}."
                             )
-                            offset_buf.clear()
+                        token_min = arr_min if token_min is None else min(token_min, arr_min)
+                        token_max = arr_max if token_max is None else max(token_max, arr_max)
+                        token_chunks.append(arr)
+                        token_buf_len += doc_len
+                        token_count += doc_len
+                        document_count += 1
+                        doc_lengths.append(doc_len)
+                        if token_buf_len >= flush_tokens:
+                            _flush_chunk(
+                                data_stream, token_chunks, dtype=np_token_dtype, digest=token_digest
+                            )
+                            token_buf_len = 0
 
-                _write_little_endian(
-                    data_stream, token_buf, typecode=token_typecode, digest=token_digest
-                )
-                _write_little_endian(
-                    off_stream, offset_buf, typecode="Q", digest=offsets_digest
-                )
+                    if target_iter is not None:
+                        assert tgt_stream is not None and tgt_digest is not None
+                        t_arr = _to_int64_array(next(target_iter), label="target_ids")
+                        if int(t_arr.size) != doc_len:
+                            raise ValueError("target_ids document length mismatch.")
+                        if doc_len > 0:
+                            invalid_t = (t_arr != -100) & ((t_arr < 0) | (t_arr >= vocab_size))
+                            if bool(invalid_t.any()):
+                                raise ValueError(f"target_ids contain value outside [-100, {vocab_size}).")
+                            tgt_chunks.append(t_arr)
+                            tgt_buf_len += doc_len
+                            if tgt_buf_len >= flush_tokens:
+                                _flush_chunk(
+                                    tgt_stream, tgt_chunks, dtype=np_i64_dtype, digest=tgt_digest
+                                )
+                                tgt_buf_len = 0
+
+                    if mask_iter is not None:
+                        assert mask_stream is not None and mask_digest is not None
+                        m_arr = _to_int64_array(next(mask_iter), label="loss_mask")
+                        if int(m_arr.size) != doc_len:
+                            raise ValueError("loss_mask document length mismatch.")
+                        if doc_len > 0:
+                            if bool(((m_arr != 0) & (m_arr != 1)).any()):
+                                raise ValueError("loss_mask values must be 0/1.")
+                            mask_chunks.append(m_arr)
+                            mask_buf_len += doc_len
+                            if mask_buf_len >= flush_tokens:
+                                _flush_chunk(
+                                    mask_stream, mask_chunks, dtype=np_u8_dtype, digest=mask_digest
+                                )
+                                mask_buf_len = 0
+
+                _flush_chunk(data_stream, token_chunks, dtype=np_token_dtype, digest=token_digest)
+                offsets = np.empty(len(doc_lengths) + 1, dtype=np_u64_dtype)
+                offsets[0] = 0
+                if doc_lengths:
+                    np.cumsum(np.asarray(doc_lengths, dtype=np_u64_dtype), out=offsets[1:])
+                off_payload = offsets.tobytes()
+                off_stream.write(off_payload)
+                offsets_digest.update(off_payload)
+
                 data_stream.flush()
                 off_stream.flush()
                 if tgt_stream is not None and tgt_digest is not None:
-                    _write_little_endian(tgt_stream, tgt_buf, typecode="q", digest=tgt_digest)
+                    _flush_chunk(tgt_stream, tgt_chunks, dtype=np_i64_dtype, digest=tgt_digest)
                     tgt_stream.flush()
                 if mask_stream is not None and mask_digest is not None:
-                    _write_little_endian(mask_stream, mask_buf, typecode="B", digest=mask_digest)
+                    _flush_chunk(mask_stream, mask_chunks, dtype=np_u8_dtype, digest=mask_digest)
                     mask_stream.flush()
             finally:
                 if tgt_stream is not None:
@@ -346,10 +360,18 @@ def pack_token_documents_to_shards(
             _emit_batch()
 
     for doc in token_documents:
-        doc_ids = [int(t) for t in doc]
-        tgt_doc = [int(t) for t in next(target_iter)] if target_iter is not None else None
-        msk_doc = [int(t) for t in next(mask_iter)] if mask_iter is not None else None
-        if not doc_ids:
+        doc_ids = doc if isinstance(doc, (list, np.ndarray)) else list(doc)
+        tgt_doc = (
+            (lambda x: x if isinstance(x, (list, np.ndarray)) else list(x))(next(target_iter))
+            if target_iter is not None
+            else None
+        )
+        msk_doc = (
+            (lambda x: x if isinstance(x, (list, np.ndarray)) else list(x))(next(mask_iter))
+            if mask_iter is not None
+            else None
+        )
+        if len(doc_ids) == 0:
             continue
         if max_total_tokens is not None and total_tokens >= max_total_tokens:
             break
@@ -700,3 +722,61 @@ def pull_and_decompress_shards(
         "decompressed_files": decompressed,
         "manifest_count": len(list(out_root.glob("*.manifest.json"))),
     }
+
+
+class AsyncShardBatchUploader:
+    """Bounded background uploader thread (queue.Queue(maxsize=1)) for shard batches."""
+
+    def __init__(self, maxsize: int = 1) -> None:
+        import queue
+        import threading
+
+        self._queue: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=max(1, int(maxsize)))
+        self._error: BaseException | None = None
+        self._closed = False
+        self._thread = threading.Thread(
+            target=self._run, name="qna-async-uploader", daemon=True
+        )
+        self._thread.start()
+
+    def _run(self) -> None:
+        while True:
+            job = self._queue.get()
+            try:
+                if job is None:
+                    return
+                upload_and_prune_shard_batch(**job)
+            except BaseException as exc:
+                self._error = exc
+                return
+            finally:
+                self._queue.task_done()
+
+    def _check_error(self) -> None:
+        if self._error is not None:
+            raise RuntimeError("Background shard upload failed.") from self._error
+
+    def submit(self, **kwargs: Any) -> None:
+        if self._closed:
+            raise RuntimeError("AsyncShardBatchUploader is already closed.")
+        self._check_error()
+        while True:
+            self._check_error()
+            try:
+                self._queue.put(kwargs, timeout=0.25)
+                return
+            except Exception:
+                if not self._thread.is_alive():
+                    self._check_error()
+                    raise RuntimeError("Background shard uploader thread exited unexpectedly.")
+
+    def close(self) -> None:
+        if self._closed:
+            self._check_error()
+            return
+        self._closed = True
+        if self._thread.is_alive():
+            self._queue.put(None)
+            self._thread.join()
+        self._check_error()
+

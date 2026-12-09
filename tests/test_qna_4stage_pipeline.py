@@ -498,3 +498,175 @@ def test_stage3_assistant_stop_mask_trailing_flush_and_stage2_cli_parity(tmp_pat
     repos = {s.repo_id for s in specs}
     assert qna.SWALLOW_MATH_V2_REPO in repos
     assert qna.SWALLOW_CODE_V2_REPO in repos
+
+
+def test_qna_build_tokenizer_dry_run_and_special_ids(tmp_path: Path) -> None:
+    from transformers import AutoTokenizer
+    import qna_build_tokenizer as qbt
+
+    out_dir = tmp_path / "tok_512"
+    rc = qbt.main(["--dry-run", "--vocab-size", "512", "--output-dir", str(out_dir)])
+    assert rc == 0
+    assert (out_dir / "tokenizer.json").is_file()
+    assert (out_dir / "tokenizer_config.json").is_file()
+    assert (out_dir / "special_tokens_map.json").is_file()
+
+    loaded = AutoTokenizer.from_pretrained(str(out_dir))
+    assert len(loaded) == 512
+    ids = qbt.validate_qna_tokenizer(loaded)
+    assert len(ids) == len(qbt.REQUIRED_TOOL_TOKENS)
+    for idx, tok_str in enumerate(qbt.QNA_SPECIAL_TOKENS):
+        assert loaded.convert_tokens_to_ids(tok_str) == idx
+        assert loaded.encode(tok_str, add_special_tokens=False) == [idx]
+
+
+def test_vectorized_shard_writer_exact_byte_parity(tmp_path: Path) -> None:
+    import numpy as np
+
+    docs = [[1, 2, 3, 0], [4, 5, 0]]
+    tgts = [[-100, 2, 3, 0], [-100, 5, 0]]
+    msks = [[0, 1, 1, 1], [0, 1, 1]]
+    man_path = write_packed_binary_shard(
+        docs,
+        tmp_path,
+        shard_id="vec_test_00000",
+        vocab_size=64,
+        token_dtype="uint32",
+        target_id_documents=tgts,
+        loss_mask_documents=msks,
+    )
+    man = json.loads(man_path.read_text(encoding="utf-8"))
+    raw_bin = (tmp_path / man["data_path"]).read_bytes()
+    raw_off = (tmp_path / man["documents"]["path"]).read_bytes()
+    raw_tgt = (tmp_path / man["target_ids"]["path"]).read_bytes()
+    raw_msk = (tmp_path / man["loss_mask"]["path"]).read_bytes()
+
+    assert raw_bin == np.asarray([1, 2, 3, 0, 4, 5, 0], dtype="<u4").tobytes()
+    assert raw_off == np.asarray([0, 4, 7], dtype="<u8").tobytes()
+    assert raw_tgt == np.asarray([-100, 2, 3, 0, -100, 5, 0], dtype="<i8").tobytes()
+    assert raw_msk == np.asarray([0, 1, 1, 1, 0, 1, 1], dtype=np.uint8).tobytes()
+    assert hashlib.sha256(raw_bin).hexdigest() == man["sha256"]
+    assert hashlib.sha256(raw_off).hexdigest() == man["documents"]["sha256"]
+    assert hashlib.sha256(raw_tgt).hexdigest() == man["target_ids"]["sha256"]
+    assert hashlib.sha256(raw_msk).hexdigest() == man["loss_mask"]["sha256"]
+
+
+def test_multiworker_stage1_packing_trailing_flush_and_cursor(tmp_path: Path) -> None:
+    import qna_build_tokenizer as qbt
+    from qna_shard_writer import AsyncShardBatchUploader
+
+    tok_dir = tmp_path / "tok"
+    assert qbt.main(["--dry-run", "--vocab-size", "1024", "--output-dir", str(tok_dir)]) == 0
+    tok = qna._load_qna_tokenizer(tok_dir)
+
+    raw_rows = [
+        {"text": f"Transformers process packed sequence document {i} cleanly with uint64 offsets."}
+        for i in range(12)
+    ]
+    spec = qna.CorpusSourceSpec(repo_id="dummy/s1", weight=1.0, text_columns=("text",))
+    cursor_path = tmp_path / "cursor.json"
+    out_dir = tmp_path / "shards"
+    progress = {"raw": 0, "seen": 0, "c_raw": 0, "c_seen": 0}
+
+    def track(it):
+        for x in it:
+            progress["c_raw"] = progress["raw"]
+            progress["c_seen"] = progress["seen"]
+            yield x
+
+    stream = track(
+        qna.stream_tokenized_documents_parallel(
+            [spec],
+            tokenizer=tok,
+            tokenizer_dir=tok_dir,
+            eos_id=int(tok.eos_token_id),
+            workers=2,
+            doc_batch_size=4,
+            max_total_documents=12,
+            seed=42,
+            loader_fn=lambda *a, **k: list(raw_rows),
+            enable_quality_filters=False,
+            on_document_seen=lambda c: progress.__setitem__("seen", c),
+            on_raw_document_consumed=lambda c: progress.__setitem__("raw", c),
+        )
+    )
+    uploader = AsyncShardBatchUploader(maxsize=1)
+    try:
+        summary = pack_token_documents_to_shards(
+            stream,
+            out_dir,
+            vocab_size=len(tok),
+            shard_prefix="stage1",
+            shard_tokens=30,
+            flush_every_shards=2,
+            on_shard_batch=lambda manifests, next_idx, tot_toks, tot_docs: uploader.submit(
+                manifest_paths=manifests,
+                prune_local=False,
+                cursor_path=cursor_path,
+                next_shard_index=next_idx,
+                total_tokens=tot_toks,
+                total_documents=tot_docs,
+                seen_documents=progress["c_seen"],
+                raw_documents_consumed=progress["c_raw"],
+            ),
+        )
+    finally:
+        uploader.close()
+
+    assert summary.total_documents == 12
+    assert len(summary.manifest_paths) >= 3
+    cur = load_pack_cursor(cursor_path)
+    assert cur["next_shard_index"] == summary.next_shard_index
+    assert cur["total_tokens"] == summary.total_tokens
+    assert cur["total_documents"] == 12
+    assert cur["raw_documents_consumed"] == 12
+
+
+def test_stage3_non_truncation_skip_default_and_opt_in() -> None:
+    tok = MockQnATokenizer()
+    long_turns = [
+        {"role": "user", "content": "Explain attention."},
+        {"role": "assistant", "content": " ".join([f"word{i}" for i in range(60)])},
+    ]
+    assert qna.encode_sft_trajectory(long_turns, tok, max_length=32) is None
+    truncated = qna.encode_sft_trajectory(
+        long_turns, tok, max_length=32, skip_if_exceeds_max_length=False
+    )
+    assert truncated is not None
+    assert len(truncated["input_ids"]) == 32
+
+
+def test_qna_notebooks_nbformat4_and_cli_parity() -> None:
+    import re
+    import shlex
+    import qna_build_tokenizer as qbt
+
+    nb_dir = Path(__file__).resolve().parents[1] / "notebooks" / "qna"
+    expected = (
+        "01_qna_tokenizer_32k.ipynb",
+        "02_qna_sft_stage3_and_stage4_prep.ipynb",
+        "03_qna_stage2_midtrain_4b_prep.ipynb",
+        "04_qna_stage1_pretrain_21b_prep.ipynb",
+    )
+    for name in expected:
+        nb_path = nb_dir / name
+        assert nb_path.is_file(), f"Missing notebook {nb_path}"
+        nb = json.loads(nb_path.read_text(encoding="utf-8"))
+        assert nb["nbformat"] == 4
+        for cell in nb["cells"]:
+            if cell["cell_type"] == "code":
+                assert cell["outputs"] == []
+                src = "".join(cell["source"])
+                for script_name, parser_fn in (
+                    ("qna_build_tokenizer.py", qbt.parse_args),
+                    ("qna_prepare_data.py", qna.parse_args),
+                ):
+                    if script_name in src:
+                        # Extract python3 <script> ... command string and verify all --flags parse
+                        for m in re.finditer(rf'f"python3 {re.escape(script_name)} ([^"]+)"', src):
+                            cmd_body = re.sub(r"\{[^}]+\}", "DUMMY", m.group(1))
+                            # Replace multiline f-string concatenation artifacts
+                            cmd_body = cmd_body.replace('"\n    f"', " ").replace('"\n        f"', " ")
+                            tokens = shlex.split(cmd_body)
+                            parser_fn(tokens)
+
