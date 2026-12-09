@@ -1,0 +1,26 @@
+stage: stage3
+name: qna_stage3_sft
+sequence_length: 4096
+shard_tokens: 10000000
+token_dtype: uint32
+output_sidecars: ["documents.u64", "target_ids.i64", "loss_mask.u8"]
+decontaminate_eval: true
+dedup_prompts: true
+eval_benchmark: "benchmarks/qna_eval_100.json"
+max_sft_tokens: 4096
+tool_mix_ratio: 0.15
+
+smoltalk2_sft_english_no_think_allowlist:
+  - smoltalk_smollm3_everyday_conversations_no_think
+  - smoltalk_smollm3_smol_magpie_ultra_no_think
+  - smoltalk_smollm3_systemchats_30k_no_think
+  - smoltalk_smollm3_smol_summarize_no_think
+  - smoltalk_smollm3_smol_rewrite_no_think
+  - smoltalk_smollm3_explore_instruct_rewriting_no_think
+  - OpenHermes_2.5_no_think
+  - tulu_3_sft_personas_instruction_following_no_think
+  - hermes_function_calling_v1_no_think
+  - xlam_traces_no_think
+  - Mixture_of_Thoughts_science_no_think
+  - OpenThoughts3_1.2M_no_think_no_think
+  - table_gpt_no_think

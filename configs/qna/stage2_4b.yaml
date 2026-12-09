@@ -1,0 +1,69 @@
+stage: stage2
+name: qna_stage2_4b
+target_tokens: 4000000000
+sequence_length: 4096
+shard_tokens: 50000000
+token_dtype: uint32
+language: en
+decontaminate_eval: true
+eval_benchmark: "benchmarks/qna_eval_100.json"
+
+filters:
+  strip_boilerplate: true
+  min_chars: 150
+  max_chars: 24000
+  max_dup_line_ratio: 0.50
+  max_rep_5gram_ratio: 0.30
+  min_english_score: 0.80
+  max_mid_tokens: 3800
+  max_code_line_len: 500
+  min_code_alnum_ratio: 0.20
+  check_python_syntax: true
+
+sources:
+  - name: finephrase
+    repo_id: "HuggingFaceFW/finephrase"
+    config: "all"
+    weight: 0.25
+    text_columns: ["text", "phrase", "content"]
+  - name: finepdfs_long_2k_4k
+    repo_id: "HuggingFaceFW/finepdfs_edu_50BT-dclm_30BT-fineweb_edu_20BT-shuffled"
+    weight: 0.10
+    min_chars: 6000
+    text_columns: ["text", "content"]
+  - name: finemath_4plus
+    repo_id: "HuggingFaceTB/finemath"
+    config: "finemath-4plus"
+    weight: 0.25
+    optional_upgrade_repo: "tokyotech-llm/swallow-math-v2"
+    text_columns: ["text", "content"]
+  - name: smoltalk2_mid_capped
+    repo_id: "HuggingFaceTB/smoltalk2"
+    config: "Mid"
+    split: "Llama_Nemotron_Post_Training_Dataset_reasoning_r1"
+    weight: 0.12
+    max_mid_tokens: 3800
+    format_messages: true
+  - name: smoltalk2_concise_no_think
+    repo_id: "HuggingFaceTB/smoltalk2"
+    config: "SFT"
+    split: "smoltalk_smollm3_everyday_conversations_no_think"
+    weight: 0.08
+    max_mid_tokens: 3800
+    format_messages: true
+  - name: starcoder_python
+    repo_id: "bigcode/starcoderdata"
+    data_dir: "python"
+    weight: 0.10
+    gated: true
+    is_code: true
+    is_python: true
+    optional_upgrade_repo: "tokyotech-llm/swallow-code-v2"
+    text_columns: ["content", "text"]
+  - name: starcoder_markdown
+    repo_id: "bigcode/starcoderdata"
+    data_dir: "markdown"
+    weight: 0.10
+    gated: true
+    is_code: true
+    text_columns: ["content", "text"]
