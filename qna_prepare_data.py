@@ -369,7 +369,7 @@ def build_stage2_4b_sources(
     ]
 
     # 25% Math (FineMath-4plus or optional swallow-math-v2)
-    if math_source == "swallow_math_v2":
+    if math_source in {"swallow_math_v2", SWALLOW_MATH_V2_REPO}:
         sources.append(
             CorpusSourceSpec(
                 repo_id=SWALLOW_MATH_V2_REPO,
@@ -417,7 +417,7 @@ def build_stage2_4b_sources(
     )
 
     # 20% Clean syntax-verified Code (StarCoderData or optional swallow-code-v2)
-    if code_source == "swallow_code_v2":
+    if code_source in {"swallow_code_v2", SWALLOW_CODE_V2_REPO}:
         sources.append(
             CorpusSourceSpec(
                 repo_id=SWALLOW_CODE_V2_REPO,
@@ -786,7 +786,7 @@ def encode_sft_trajectory(
         prev_role = role
 
     if include_document_eos:
-        _append_masked([eos_id], False)
+        _append_masked([eos_id], prev_role == "assistant")
 
     input_ids = input_ids[:max_length]
     target_ids = target_ids[:max_length]
@@ -1044,8 +1044,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--max-conversations", type=int, default=50_000)
     parser.add_argument("--max-mid-tokens", type=int, default=3800)
     parser.add_argument("--max-sft-tokens", type=int, default=4096)
-    parser.add_argument("--math-source", default="finemath-4plus", choices=("finemath-4plus", "swallow_math_v2"))
-    parser.add_argument("--code-source", default="starcoderdata", choices=("starcoderdata", "swallow_code_v2"))
+    parser.add_argument(
+        "--math-source",
+        "--stage2-math-source",
+        dest="math_source",
+        default="finemath-4plus",
+        choices=("finemath-4plus", "finemath4", "swallow_math_v2", "tokyotech-llm/swallow-math-v2"),
+    )
+    parser.add_argument(
+        "--code-source",
+        "--stage2-code-source",
+        dest="code_source",
+        default="starcoderdata",
+        choices=("starcoderdata", "swallow_code_v2", "tokyotech-llm/swallow-code-v2"),
+    )
     parser.add_argument("--smoltalk2-split", default=None)
     parser.add_argument("--use-smoltalk2-sft", action="store_true")
     parser.add_argument("--use-smoltalk2-preference", action="store_true")

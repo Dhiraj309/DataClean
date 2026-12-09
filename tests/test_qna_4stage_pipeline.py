@@ -366,7 +366,7 @@ def test_resumable_cursor_skip_zstd_hfxet_and_sidecars(tmp_path: Path, monkeypat
     assert encoded is not None
     assert encoded["loss_mask"][0] == 0 and encoded["target_ids"][0] == -100  # <|user|> masked
     assert 1 in encoded["loss_mask"]  # assistant tokens supervised
-    assert encoded["loss_mask"][-1] == 0 and encoded["target_ids"][-1] == -100  # <|eos|> masked
+    assert encoded["loss_mask"][-1] == 1 and encoded["target_ids"][-1] == tok.eos_token_id  # assistant stop <|eos|> supervised
 
     sidecar_dir = tmp_path / "sidecars"
     man_path = write_packed_binary_shard(
@@ -410,3 +410,91 @@ def test_resumable_cursor_skip_zstd_hfxet_and_sidecars(tmp_path: Path, monkeypat
             ]
         )
         assert rc == 0
+
+
+def test_stage3_assistant_stop_mask_trailing_flush_and_stage2_cli_parity(tmp_path: Path) -> None:
+    tok = MockQnATokenizer()
+    vocab = tok.get_vocab()
+    user_id = vocab[qna.USER_TOKEN]
+    assistant_id = vocab[qna.ASSISTANT_TOKEN]
+    tool_open_id = vocab[qna.TOOL_OUT_OPEN_TOKEN]
+    tool_close_id = vocab[qna.TOOL_OUT_CLOSE_TOKEN]
+    end_id = vocab[qna.END_TOKEN]
+    eos_id = tok.eos_token_id
+
+    turns = [
+        {"role": "user", "content": "Count letters."},
+        {"role": "assistant", "content": "<|python|>print(3)</|python|>"},
+        {"role": "tool_out", "content": "3"},
+        {"role": "assistant", "content": "The answer is 3."},
+    ]
+    enc = qna.encode_sft_trajectory(turns, tok, max_length=256, include_document_eos=True)
+    assert enc is not None
+
+    # Every <|user|>, <|assistant|>, <|tool_out|>, </|tool_out|> token must be masked
+    for idx, tid in enumerate(enc["input_ids"]):
+        if tid in {user_id, assistant_id, tool_open_id, tool_close_id}:
+            assert enc["loss_mask"][idx] == 0
+            assert enc["target_ids"][idx] == -100
+
+    # Assistant closing stop tokens (<|end|> and terminating <|eos|>) must be supervised
+    assert enc["input_ids"][-2] == end_id
+    assert enc["loss_mask"][-2] == 1 and enc["target_ids"][-2] == end_id
+    assert enc["input_ids"][-1] == eos_id
+    assert enc["loss_mask"][-1] == 1 and enc["target_ids"][-1] == eos_id
+
+    # Non-divisible trailing flush: 3 shards with flush_every_shards=2
+    docs = [[10, 11, 12, 13, 14] for _ in range(3)]
+    cursor_path = tmp_path / "trailing_cursor.json"
+    out_dir = tmp_path / "trailing_shards"
+    uploaded: list[str] = []
+
+    class FakeApi:
+        def upload_file(self, *, path_or_fileobj, path_in_repo, repo_id, repo_type):
+            uploaded.append(path_in_repo)
+
+    summary = pack_token_documents_to_shards(
+        docs,
+        out_dir,
+        vocab_size=len(tok),
+        shard_prefix="stage1",
+        shard_tokens=5,
+        flush_every_shards=2,
+        on_shard_batch=lambda manifests, next_idx, tot_toks, tot_docs: upload_and_prune_shard_batch(
+            manifests,
+            hf_upload_repo="owner/dummy",
+            hf_path_prefix="stage1",
+            prune_local=True,
+            cursor_path=cursor_path,
+            next_shard_index=next_idx,
+            total_tokens=tot_toks,
+            total_documents=tot_docs,
+            hf_api=FakeApi(),
+        ),
+    )
+    assert summary.next_shard_index == 3
+    assert len(summary.manifest_paths) == 3
+    assert len([p for p in uploaded if p.endswith(".manifest.json")]) == 3
+    assert list(out_dir.glob("*.bin")) == []
+    cur = load_pack_cursor(cursor_path)
+    assert cur["next_shard_index"] == 3
+    assert cur["total_tokens"] == 15
+    assert cur["total_documents"] == 3
+
+    # TrainLM Stage 2 CLI flag parity (--stage2-math-source / --stage2-code-source)
+    parsed = qna.parse_args(
+        [
+            "--stage",
+            "stage2",
+            "--output-dir",
+            str(tmp_path),
+            "--stage2-math-source",
+            "tokyotech-llm/swallow-math-v2",
+            "--stage2-code-source",
+            "tokyotech-llm/swallow-code-v2",
+        ]
+    )
+    specs = qna.build_stage2_4b_sources(math_source=parsed.math_source, code_source=parsed.code_source)
+    repos = {s.repo_id for s in specs}
+    assert qna.SWALLOW_MATH_V2_REPO in repos
+    assert qna.SWALLOW_CODE_V2_REPO in repos
