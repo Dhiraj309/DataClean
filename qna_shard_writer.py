@@ -306,6 +306,7 @@ def pack_token_documents_to_shards(
     flush_every_shards: int | None = None,
     flush_interval_seconds: float | None = None,
     on_shard_batch: Callable[[list[Path], int, int, int], None] | None = None,
+    on_progress: Callable[[int, int, int, bool], None] | None = None,
 ) -> PackedShardSummary:
     """Pack token (and optional TokenSidecar) documents into checksummed explicit_v1 shards."""
     if shard_tokens < 1:
@@ -362,6 +363,8 @@ def pack_token_documents_to_shards(
         shard_masks.clear()
         shard_token_count = 0
         shard_index += 1
+        if on_progress is not None:
+            on_progress(total_tokens, total_documents, len(manifests), True)
         count_hit = flush_every_shards is not None and len(pending_batch) >= flush_every_shards
         time_hit = (
             flush_interval_seconds is not None
@@ -397,6 +400,8 @@ def pack_token_documents_to_shards(
         shard_token_count += len(doc_ids)
         total_tokens += len(doc_ids)
         total_documents += 1
+        if on_progress is not None and (total_documents & 2047) == 0:
+            on_progress(total_tokens, total_documents, len(manifests), False)
         if max_total_tokens is not None and total_tokens >= max_total_tokens:
             break
 
@@ -939,6 +944,9 @@ class AsyncShardBatchUploader:
         import threading
 
         self._queue: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=max(1, int(maxsize)))
+        self._lock = threading.Lock()
+        self._queued_shards = 0
+        self._committed_shards = 0
         self._error: BaseException | None = None
         self._closed = False
         self._thread = threading.Thread(
@@ -946,13 +954,21 @@ class AsyncShardBatchUploader:
         )
         self._thread.start()
 
+    def stats(self) -> tuple[int, int]:
+        with self._lock:
+            return self._queued_shards, self._committed_shards
+
     def _run(self) -> None:
         while True:
             job = self._queue.get()
             try:
                 if job is None:
                     return
+                batch_len = len(job.get("manifest_paths") or ())
                 upload_and_prune_shard_batch(**job)
+                with self._lock:
+                    self._queued_shards = max(0, self._queued_shards - batch_len)
+                    self._committed_shards += batch_len
             except BaseException as exc:
                 self._error = exc
                 return
@@ -967,10 +983,13 @@ class AsyncShardBatchUploader:
         if self._closed:
             raise RuntimeError("AsyncShardBatchUploader is already closed.")
         self._check_error()
+        batch_len = len(kwargs.get("manifest_paths") or ())
         while True:
             self._check_error()
             try:
                 self._queue.put(kwargs, timeout=0.25)
+                with self._lock:
+                    self._queued_shards += batch_len
                 return
             except Exception:
                 if not self._thread.is_alive():
