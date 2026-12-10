@@ -17,6 +17,8 @@ os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
 os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
 os.environ.setdefault("HF_DATASETS_DISABLE_PROGRESS_BARS", "1")
 os.environ.setdefault("TRANSFORMERS_VERBOSITY", "error")
+os.environ.setdefault("DATASETS_VERBOSITY", "error")
+os.environ.setdefault("TQDM_DISABLE", "1")
 
 import argparse
 from collections import deque
@@ -31,10 +33,46 @@ import random
 import shutil
 import sys
 import threading
+import time
 from typing import Any
 
-for _noisy in ("httpx", "httpcore", "huggingface_hub", "datasets", "fsspec", "urllib3", "transformers"):
-    logging.getLogger(_noisy).setLevel(logging.WARNING)
+_NOISY_LOGGERS: tuple[str, ...] = (
+    "httpx",
+    "httpcore",
+    "huggingface_hub",
+    "datasets",
+    "fsspec",
+    "urllib3",
+    "transformers",
+)
+
+
+def configure_quiet_logging(verbose: bool = False) -> None:
+    """Silence third-party HTTP/HF/tqdm progress spam unless --verbose is requested."""
+    level = logging.INFO if verbose else logging.ERROR
+    for name in _NOISY_LOGGERS:
+        logging.getLogger(name).setLevel(level)
+    if verbose:
+        os.environ.pop("TQDM_DISABLE", None)
+    else:
+        os.environ["TQDM_DISABLE"] = "1"
+        os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
+        os.environ["HF_DATASETS_DISABLE_PROGRESS_BARS"] = "1"
+        try:
+            from huggingface_hub.utils import logging as hf_logging
+
+            hf_logging.set_verbosity_error()
+        except Exception:
+            pass
+        try:
+            from datasets.utils import logging as ds_logging
+
+            ds_logging.set_verbosity_error()
+        except Exception:
+            pass
+
+
+configure_quiet_logging(verbose=False)
 
 from qna_scrubber import (
     DEFAULT_EVAL_BENCHMARK_PATH,
@@ -634,6 +672,20 @@ def stream_weighted_corpus(
 _WORKER_STATE: dict[str, Any] = {}
 
 
+def _load_worker_fast_tokenizer(tokenizer_dir: str) -> Any:
+    tok_json = Path(tokenizer_dir) / "tokenizer.json"
+    if tok_json.is_file():
+        try:
+            from tokenizers import Tokenizer
+
+            return Tokenizer.from_file(str(tok_json))
+        except Exception:
+            pass
+    from transformers import AutoTokenizer
+
+    return AutoTokenizer.from_pretrained(tokenizer_dir)
+
+
 def _init_qna_worker(
     tokenizer_dir: str,
     specs: tuple[CorpusSourceSpec, ...],
@@ -644,9 +696,7 @@ def _init_qna_worker(
 ) -> None:
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
     os.environ["RAYON_NUM_THREADS"] = "1"
-    from transformers import AutoTokenizer
-
-    tok = AutoTokenizer.from_pretrained(tokenizer_dir)
+    tok = _load_worker_fast_tokenizer(tokenizer_dir)
     eval_ngrams, exact_prompts = (
         build_eval_13gram_index(eval_path) if decontaminate_eval else (set(), set())
     )
@@ -671,14 +721,17 @@ def _batch_tokenize_texts(
 ) -> list[list[int]]:
     if not texts:
         return []
-    if callable(tokenizer):
+    if hasattr(tokenizer, "encode_batch") and not callable(tokenizer):
+        encoded_batch = tokenizer.encode_batch(texts, add_special_tokens=False)
+        input_ids_batch = [enc.ids if hasattr(enc, "ids") else enc for enc in encoded_batch]
+    elif callable(tokenizer):
         encoded = tokenizer(texts, add_special_tokens=False, truncation=False)
         input_ids_batch = encoded["input_ids"]
     else:
         input_ids_batch = [tokenizer.encode(t, add_special_tokens=False) for t in texts]
     docs: list[list[int]] = []
     for raw_ids in input_ids_batch:
-        ids = [int(t) for t in raw_ids]
+        ids = list(raw_ids) if isinstance(raw_ids, list) else [int(t) for t in raw_ids]
         if not ids:
             continue
         if ids[-1] != eos_id:
@@ -767,7 +820,7 @@ def _iter_weighted_raw_batches(
 
     stop_event = threading.Event()
     source_queues: list[queue.Queue[list[Any] | BaseException | None]] = [
-        queue.Queue(maxsize=4) for _ in opened
+        queue.Queue(maxsize=8) for _ in opened
     ]
     per_source_skip = {
         skey: int((source_offsets or {}).get(skey, 0)) for _idx, skey, _spec, _it in opened
@@ -779,7 +832,7 @@ def _iter_weighted_raw_batches(
         it: Iterator[Mapping[str, Any]],
         skip_n: int,
     ) -> None:
-        chunk_sz = 64
+        chunk_sz = 128
         buf: list[Any] = []
         skipped = 0
         try:
@@ -916,8 +969,8 @@ def stream_tokenized_documents_parallel(
     if not specs:
         return
 
-    prefetch_q: queue.Queue[tuple[list[tuple[int, dict[str, Any]]], int] | BaseException | None] = (
-        queue.Queue(maxsize=max(4, int(workers) * 2))
+    prefetch_q: queue.Queue[tuple[list[tuple[int, dict[str, Any]]], int, dict[str, int]] | BaseException | None] = (
+        queue.Queue(maxsize=max(8, int(workers) * 3))
     )
     stop_event = threading.Event()
 
@@ -949,7 +1002,7 @@ def stream_tokenized_documents_parallel(
     prefetch_thread = threading.Thread(target=_prefetch_loop, name="qna-stream-prefetch", daemon=True)
     prefetch_thread.start()
 
-    def _next_prefetched() -> tuple[list[tuple[int, dict[str, Any]]], int] | None:
+    def _next_prefetched() -> tuple[list[tuple[int, dict[str, Any]]], int, dict[str, int]] | None:
         item = prefetch_q.get()
         if item is None:
             return None
@@ -963,7 +1016,7 @@ def stream_tokenized_documents_parallel(
 
     try:
         if use_pool:
-            max_inflight = max(2, int(workers) * 2)
+            max_inflight = max(4, int(workers) * 3)
             with ProcessPoolExecutor(
                 max_workers=int(workers),
                 initializer=_init_qna_worker,
@@ -1575,12 +1628,97 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--preference-out", default=None)
     parser.add_argument("--grpo-out", default=None)
     parser.add_argument("--max-grpo-prompts", type=int, default=80)
+    parser.add_argument("--log-interval-seconds", type=float, default=15.0)
+    parser.add_argument("--verbose", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     return parser.parse_args(argv)
 
 
+def _fmt_count(val: float) -> str:
+    if val >= 1e9:
+        return f"{val / 1e9:.2f}B"
+    if val >= 1e6:
+        return f"{val / 1e6:.2f}M"
+    if val >= 1e3:
+        return f"{val / 1e3:.1f}k"
+    return f"{int(val)}"
+
+
+def _fmt_eta(seconds: float | None) -> str:
+    if seconds is None or seconds < 0 or seconds > 1e8:
+        return "n/a"
+    sec = int(round(seconds))
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    if h > 0:
+        return f"{h}h{m:02d}m"
+    if m > 0:
+        return f"{m}m{s:02d}s"
+    return f"{s}s"
+
+
+class _QnaProgressReporter:
+    """Compact smol_*-style periodic + per-shard progress reporter."""
+
+    def __init__(
+        self,
+        *,
+        stage: str,
+        prev_tokens: int,
+        target_tokens: int | None,
+        log_interval_seconds: float = 15.0,
+        uploader: AsyncShardBatchUploader | None = None,
+    ) -> None:
+        self.stage = stage
+        self.prev_tokens = int(prev_tokens)
+        self.target_tokens = int(target_tokens) if target_tokens is not None else None
+        self.log_interval = max(0.5, float(log_interval_seconds))
+        self.uploader = uploader
+        self.start_t = time.monotonic()
+        self.last_t = self.start_t
+        self.last_tokens = 0
+
+    def format_line(self, run_tokens: int, run_docs: int, shards_packed: int) -> str:
+        now = time.monotonic()
+        elapsed = max(1e-6, now - self.start_t)
+        dt = max(1e-6, now - self.last_t)
+        inst_tok_s = (run_tokens - self.last_tokens) / dt
+        avg_tok_s = run_tokens / elapsed
+        docs_s = run_docs / elapsed
+        self.last_t = now
+        self.last_tokens = run_tokens
+
+        cum_tokens = self.prev_tokens + run_tokens
+        if self.target_tokens and self.target_tokens > 0:
+            pct = min(100.0, 100.0 * cum_tokens / self.target_tokens)
+            tok_part = f"{_fmt_count(cum_tokens)}/{_fmt_count(self.target_tokens)} ({pct:.1f}%)"
+            rem = max(0, self.target_tokens - cum_tokens)
+            eta = _fmt_eta(rem / avg_tok_s) if avg_tok_s > 0 else "n/a"
+        else:
+            tok_part = _fmt_count(cum_tokens)
+            eta = "n/a"
+
+        if self.uploader is not None:
+            queued, committed = self.uploader.stats()
+            shard_part = f"{shards_packed}/{committed} (q={queued})"
+        else:
+            shard_part = f"{shards_packed}"
+
+        return (
+            f"[qna:{self.stage}] tokens={tok_part} | "
+            f"inst={_fmt_count(inst_tok_s)} tok/s | avg={_fmt_count(avg_tok_s)} tok/s | "
+            f"{_fmt_count(docs_s)} docs/s | shards={shard_part} | eta={eta}"
+        )
+
+    def on_progress(self, run_tokens: int, run_docs: int, shards_packed: int, shard_flushed: bool) -> None:
+        now = time.monotonic()
+        if shard_flushed or (now - self.last_t) >= self.log_interval:
+            print(self.format_line(run_tokens, run_docs, shards_packed), flush=True)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    configure_quiet_logging(verbose=args.verbose)
     enable_hf_xet()
 
     if args.pull_shards_repo is not None:
@@ -1816,6 +1954,13 @@ def main(argv: list[str] | None = None) -> int:
         if args.max_docs_per_source is not None
         else (None if args.max_total_tokens is not None else 100_000)
     )
+    reporter = _QnaProgressReporter(
+        stage=args.stage,
+        prev_tokens=prev_tokens,
+        target_tokens=args.max_total_tokens,
+        log_interval_seconds=args.log_interval_seconds,
+        uploader=uploader,
+    )
 
     try:
         if args.stage == "stage1":
@@ -1862,6 +2007,7 @@ def main(argv: list[str] | None = None) -> int:
                 flush_every_shards=effective_flush_every,
                 flush_interval_seconds=effective_flush_interval,
                 on_shard_batch=_on_batch if use_batch_callback else None,
+                on_progress=reporter.on_progress,
             )
         elif args.stage == "stage2":
             if args.dry_run:
@@ -1917,6 +2063,7 @@ def main(argv: list[str] | None = None) -> int:
                 flush_every_shards=effective_flush_every,
                 flush_interval_seconds=effective_flush_interval,
                 on_shard_batch=_on_batch if use_batch_callback else None,
+                on_progress=reporter.on_progress,
             )
         else:
             trajectories: Iterable[Sequence[Mapping[str, Any]]]
@@ -1975,6 +2122,7 @@ def main(argv: list[str] | None = None) -> int:
                 flush_every_shards=effective_flush_every,
                 flush_interval_seconds=effective_flush_interval,
                 on_shard_batch=_on_batch if use_batch_callback else None,
+                on_progress=reporter.on_progress,
             )
     finally:
         if uploader is not None:

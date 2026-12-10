@@ -248,7 +248,8 @@ def estimate_token_count(text: str, tokenizer: Any = None) -> int:
     if not raw:
         return 0
     if tokenizer is not None:
-        return len(tokenizer.encode(raw, add_special_tokens=False))
+        enc = tokenizer.encode(raw, add_special_tokens=False)
+        return len(enc.ids) if hasattr(enc, "ids") else len(enc)
     words = len(raw.split())
     return max(1, int(round(words * 1.35)), (len(raw) + 2) // 3)
 

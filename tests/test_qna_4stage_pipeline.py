@@ -872,3 +872,41 @@ def test_atomic_cumulative_manifest_and_cold_vm_hf_resume(tmp_path: Path) -> Non
     assert shard_ids == [f"stage1_{i:05d}" for i in range(len(committed_b))]
 
 
+def test_quiet_logging_progress_reporter_and_raw_tokenizer_parity(tmp_path: Path) -> None:
+    import logging
+    import os
+    from transformers import AutoTokenizer
+    import qna_build_tokenizer as qbt
+
+    qna.configure_quiet_logging(verbose=False)
+    assert os.environ.get("TQDM_DISABLE") == "1"
+    assert logging.getLogger("httpx").level == logging.ERROR
+
+    tok_dir = tmp_path / "tok"
+    assert qbt.main(["--dry-run", "--vocab-size", "512", "--output-dir", str(tok_dir)]) == 0
+    raw_tok = qna._load_worker_fast_tokenizer(str(tok_dir))
+    auto_tok = AutoTokenizer.from_pretrained(str(tok_dir))
+
+    samples = [
+        "Transformers process uint16 shards cleanly.",
+        "<|user|>Count r in strawberry<|end|><|assistant|><|python|>print(3)</|python|>",
+    ]
+    raw_docs = qna._batch_tokenize_texts(samples, raw_tok, int(auto_tok.eos_token_id))
+    auto_docs = qna._batch_tokenize_texts(samples, auto_tok, int(auto_tok.eos_token_id))
+    assert raw_docs == auto_docs
+
+    rep = qna._QnaProgressReporter(
+        stage="stage1",
+        prev_tokens=1_000_000_000,
+        target_tokens=21_000_000_000,
+        log_interval_seconds=15.0,
+    )
+    line = rep.format_line(run_tokens=250_000_000, run_docs=800_000, shards_packed=25)
+    assert "[qna:stage1]" in line
+    assert "tokens=1.25B/21.00B" in line
+    assert "tok/s" in line
+    assert "docs/s" in line
+    assert "eta=" in line
+
+
+
