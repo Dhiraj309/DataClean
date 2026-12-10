@@ -421,7 +421,7 @@ def pack_token_documents_to_shards(
     )
 
 
-def load_pack_cursor(cursor_path: str | Path) -> dict[str, int]:
+def load_pack_cursor(cursor_path: str | Path) -> dict[str, Any]:
     """Load resumable shard-packing cursor JSON if present."""
     target = Path(cursor_path).expanduser().resolve()
     if not target.is_file():
@@ -431,6 +431,7 @@ def load_pack_cursor(cursor_path: str | Path) -> dict[str, int]:
             "total_documents": 0,
             "seen_documents": 0,
             "raw_documents_consumed": 0,
+            "cursors": {},
         }
     raw = json.loads(target.read_text(encoding="utf-8"))
     return {
@@ -439,6 +440,8 @@ def load_pack_cursor(cursor_path: str | Path) -> dict[str, int]:
         "total_documents": int(raw.get("total_documents", 0)),
         "seen_documents": int(raw.get("seen_documents", 0)),
         "raw_documents_consumed": int(raw.get("raw_documents_consumed", 0)),
+        "source_offsets": dict(raw.get("source_offsets") or {}),
+        "cursors": dict(raw.get("cursors") or {}),
     }
 
 
@@ -701,6 +704,7 @@ def load_hf_resume_state(
         "seen_documents": int(cursor_payload.get("seen_documents", 0)),
         "raw_documents_consumed": int(cursor_payload.get("raw_documents_consumed", 0)),
         "source_offsets": dict(cursor_payload.get("source_offsets") or {}),
+        "cursors": dict(cursor_payload.get("cursors") or {}),
         "rng_state": cursor_payload.get("rng_state"),
         "committed_shards": committed_shards,
         "remote_cursor_path": remote_cursor,
@@ -726,6 +730,7 @@ def upload_and_prune_shard_batch(
     seen_documents: int = 0,
     raw_documents_consumed: int = 0,
     source_offsets: Mapping[str, int] | None = None,
+    cursors: Mapping[str, Mapping[str, Any]] | None = None,
     rng_state: Any = None,
     committed_shards: list[dict[str, Any]] | None = None,
     hf_api: Any = None,
@@ -763,6 +768,7 @@ def upload_and_prune_shard_batch(
         "seen_documents": int(seen_documents),
         "raw_documents_consumed": int(raw_documents_consumed),
         "source_offsets": dict(source_offsets or {}),
+        "cursors": {str(k): dict(v) for k, v in (cursors or {}).items()},
         "rng_state": rng_state,
         "committed_shards": [
             {

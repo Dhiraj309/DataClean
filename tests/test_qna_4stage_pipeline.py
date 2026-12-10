@@ -909,4 +909,241 @@ def test_quiet_logging_progress_reporter_and_raw_tokenizer_parity(tmp_path: Path
     assert "eta=" in line
 
 
+def test_parquet_o1_row_group_resume_zero_duplicates_and_skips(tmp_path: Path) -> None:
+    import numpy as np
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from qna_shard_writer import load_hf_resume_state
+
+    # Create 2 real Parquet files, each with 2 row groups of 3 rows (12 unique docs total)
+    pq_dir = tmp_path / "parquet_src"
+    pq_dir.mkdir()
+    all_texts: list[str] = []
+    pq_files: list[str] = []
+    idx = 0
+    for f_i in range(2):
+        fpath = pq_dir / f"part_{f_i:02d}.parquet"
+        writer = pq.ParquetWriter(fpath, pa.schema([("text", pa.string())]))
+        for rg_i in range(2):
+            batch_texts = [
+                f"Parquet doc {idx + j} in file {f_i} rowgroup {rg_i} testing O1 resume."
+                for j in range(3)
+            ]
+            all_texts.extend(batch_texts)
+            writer.write_table(pa.table({"text": batch_texts}))
+            idx += 3
+        writer.close()
+        pq_files.append(str(fpath))
+
+    tok = MockQnATokenizer()
+    spec = qna.CorpusSourceSpec(
+        repo_id="dummy/parquet_ds",
+        weight=1.0,
+        text_columns=("text",),
+        local_files=tuple(pq_files),
+    )
+    skey = qna._source_key(spec, 0)
+
+    # Baseline uninterrupted run (all 12 docs)
+    baseline_docs = list(
+        qna.stream_tokenized_documents_parallel(
+            [spec],
+            tokenizer=tok,
+            tokenizer_dir=None,
+            eos_id=tok.eos_token_id,
+            workers=1,
+            doc_batch_size=2,
+            prefetch_dir=tmp_path / "pf_base",
+            enable_quality_filters=False,
+        )
+    )
+    assert len(baseline_docs) == 12
+
+    # In-memory fake HF Hub
+    hub_files: dict[str, bytes] = {}
+
+    class FakeHub:
+        def create_commit(self, *, repo_id, operations, commit_message, repo_type="dataset", token=None):
+            for op in operations:
+                hub_files[op.path_in_repo] = Path(op.path_or_fileobj).read_bytes()
+
+        def list_repo_files(self, *, repo_id, repo_type="dataset"):
+            return sorted(hub_files.keys())
+
+        def download_json(self, path_in_repo):
+            if path_in_repo not in hub_files:
+                raise FileNotFoundError(path_in_repo)
+            return json.loads(hub_files[path_in_repo].decode("utf-8"))
+
+    api = FakeHub()
+
+    # Run 1: stop mid-file-1 / mid-row-group (after 7 docs: file 0 (6 docs) + file 1 rg 0 row 0 (1 doc))
+    vm1_dir = tmp_path / "vm1"
+    committed_1: list[dict] = []
+    prog1: dict = {"latest_cursors": {}, "committed_cursors": {}, "seen": 0, "c_seen": 0, "raw": 0, "c_raw": 0}
+
+    def on_doc1(sk, rc, tlen):
+        prev_t = (prog1["latest_cursors"].get(sk) or {}).get("tokens_emitted", 0)
+        prog1["latest_cursors"][sk] = {
+            "exhausted": bool(rc["exhausted"]),
+            "file_idx": int(rc["file_idx"]),
+            "row_group": int(rc["row_group"]),
+            "row_offset": int(rc["row_offset"]),
+            "tokens_emitted": int(prev_t) + int(tlen),
+        }
+
+    def track1(it):
+        for x in it:
+            prog1["committed_cursors"] = {k: dict(v) for k, v in prog1["latest_cursors"].items()}
+            prog1["c_seen"] = prog1["seen"]
+            prog1["c_raw"] = prog1["raw"]
+            yield x
+        prog1["committed_cursors"] = {k: dict(v) for k, v in prog1["latest_cursors"].items()}
+        prog1["c_seen"] = prog1["seen"]
+        prog1["c_raw"] = prog1["raw"]
+
+    s1 = track1(
+        qna.stream_tokenized_documents_parallel(
+            [spec],
+            tokenizer=tok,
+            tokenizer_dir=None,
+            eos_id=tok.eos_token_id,
+            workers=1,
+            doc_batch_size=2,
+            max_total_documents=7,
+            prefetch_dir=tmp_path / "pf1",
+            enable_quality_filters=False,
+            on_document_seen=lambda c: prog1.__setitem__("seen", c),
+            on_raw_document_consumed=lambda c: prog1.__setitem__("raw", c),
+            on_doc_cursor=on_doc1,
+        )
+    )
+    sum1 = pack_token_documents_to_shards(
+        s1,
+        vm1_dir,
+        vocab_size=len(tok),
+        token_dtype="uint16",
+        shard_prefix="stage1",
+        shard_tokens=50,
+        flush_every_shards=1,
+        on_shard_batch=lambda manifests, next_idx, tot_toks, tot_docs: upload_and_prune_shard_batch(
+            manifests,
+            hf_upload_repo="owner/qna",
+            hf_path_prefix="stage1_21b",
+            prune_local=False,
+            compress="zstd",
+            stage="stage1",
+            next_shard_index=next_idx,
+            total_tokens=tot_toks,
+            total_documents=tot_docs,
+            seen_documents=prog1["c_seen"],
+            raw_documents_consumed=prog1["c_raw"],
+            cursors=prog1["committed_cursors"],
+            committed_shards=committed_1,
+            hf_api=api,
+        ),
+    )
+
+    # Verify O(1) cursor saved at file_idx=1, row_group=0, row_offset=1
+    resumed = load_hf_resume_state("owner/qna", path_prefix="stage1_21b", stage="stage1", hf_api=api)
+    cur_s0 = resumed["cursors"][skey]
+    assert (cur_s0["file_idx"], cur_s0["row_group"], cur_s0["row_offset"]) == (1, 0, 1)
+
+    # Corrupt file 0 to PROVE Run 2 jumps O(1) straight to file_idx=1 without opening file 0
+    Path(pq_files[0]).write_bytes(b"CORRUPTED_FILE_0")
+
+    vm2_dir = tmp_path / "vm2"
+    committed_2 = list(resumed["committed_shards"])
+    prog2 = {
+        "latest_cursors": {k: dict(v) for k, v in resumed["cursors"].items()},
+        "committed_cursors": {k: dict(v) for k, v in resumed["cursors"].items()},
+        "seen": resumed["seen_documents"],
+        "c_seen": resumed["seen_documents"],
+        "raw": resumed["raw_documents_consumed"],
+        "c_raw": resumed["raw_documents_consumed"],
+    }
+
+    def on_doc2(sk, rc, tlen):
+        prev_t = (prog2["latest_cursors"].get(sk) or {}).get("tokens_emitted", 0)
+        prog2["latest_cursors"][sk] = {
+            "exhausted": bool(rc["exhausted"]),
+            "file_idx": int(rc["file_idx"]),
+            "row_group": int(rc["row_group"]),
+            "row_offset": int(rc["row_offset"]),
+            "tokens_emitted": int(prev_t) + int(tlen),
+        }
+
+    def track2(it):
+        for x in it:
+            prog2["committed_cursors"] = {k: dict(v) for k, v in prog2["latest_cursors"].items()}
+            prog2["c_seen"] = prog2["seen"]
+            prog2["c_raw"] = prog2["raw"]
+            yield x
+        prog2["committed_cursors"] = {k: dict(v) for k, v in prog2["latest_cursors"].items()}
+        prog2["c_seen"] = prog2["seen"]
+        prog2["c_raw"] = prog2["raw"]
+
+    s2 = track2(
+        qna.stream_tokenized_documents_parallel(
+            [spec],
+            tokenizer=tok,
+            tokenizer_dir=None,
+            eos_id=tok.eos_token_id,
+            workers=1,
+            doc_batch_size=2,
+            cursors=resumed["cursors"],
+            prefetch_dir=tmp_path / "pf2",
+            enable_quality_filters=False,
+            on_document_seen=lambda c: prog2.__setitem__("seen", resumed["seen_documents"] + c),
+            on_raw_document_consumed=lambda c: prog2.__setitem__("raw", resumed["raw_documents_consumed"] + c),
+            on_doc_cursor=on_doc2,
+        )
+    )
+    sum2 = pack_token_documents_to_shards(
+        s2,
+        vm2_dir,
+        vocab_size=len(tok),
+        token_dtype="uint16",
+        shard_prefix="stage1",
+        shard_tokens=50,
+        start_shard_index=resumed["next_shard_index"],
+        flush_every_shards=1,
+        on_shard_batch=lambda manifests, next_idx, tot_toks, tot_docs: upload_and_prune_shard_batch(
+            manifests,
+            hf_upload_repo="owner/qna",
+            hf_path_prefix="stage1_21b",
+            prune_local=False,
+            compress="zstd",
+            stage="stage1",
+            next_shard_index=next_idx,
+            total_tokens=resumed["total_tokens"] + tot_toks,
+            total_documents=resumed["total_documents"] + tot_docs,
+            seen_documents=prog2["c_seen"],
+            raw_documents_consumed=prog2["c_raw"],
+            cursors=prog2["committed_cursors"],
+            committed_shards=committed_2,
+            hf_api=api,
+        ),
+    )
+
+    assert sum1.total_documents == 7
+    assert sum2.total_documents == 5
+
+    # Reconstruct exact token stream from Run 1 + Run 2 shards and verify 100% equality with baseline
+    reconstructed: list[int] = []
+    for dpath in (vm1_dir, vm2_dir):
+        for bpath in sorted(dpath.glob("*.bin")):
+            reconstructed.extend(np.frombuffer(bpath.read_bytes(), dtype="<u2").tolist())
+    expected_tokens = [t for doc in baseline_docs for t in doc]
+    assert reconstructed == expected_tokens
+
+    cum_manifest = json.loads(hub_files["stage1_21b/manifest.json"].decode("utf-8"))
+    assert cum_manifest["compatibility_profile"] == "explicit_v1"
+    assert cum_manifest["total_documents"] == 12
+    assert cum_manifest["total_tokens"] == len(expected_tokens)
+    final_cur = load_hf_resume_state("owner/qna", path_prefix="stage1_21b", stage="stage1", hf_api=api)
+    assert final_cur["cursors"][skey]["exhausted"] is True
+
+
+
 
