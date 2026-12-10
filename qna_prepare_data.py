@@ -89,6 +89,11 @@ from qna_scrubber import (
     is_allowed_smoltalk2_split,
     is_python_source,
 )
+from qna_parquet_stream import (
+    QnaParquetDomainReader,
+    SingleFilePrefetcher,
+    discover_source_parquet_files,
+)
 from qna_shard_writer import (
     AsyncShardBatchUploader,
     PackedShardSummary,
@@ -172,6 +177,7 @@ class CorpusSourceSpec:
     min_chars: int = 150
     max_chars: int = 200_000
     drop_overlong: bool = False
+    local_files: tuple[str, ...] | None = None
 
 
 def _resolve_hf_token(hf_token: str | None = None) -> str | None:
@@ -741,8 +747,8 @@ def _batch_tokenize_texts(
 
 
 def _worker_scrub_and_tokenize_batch(
-    payload: tuple[list[tuple[int, dict[str, Any]]], int],
-) -> tuple[list[list[int]], int, int]:
+    payload: tuple[list[tuple[int, dict[str, Any], str, dict[str, Any] | None]], int],
+) -> tuple[list[list[int]], list[tuple[str, dict[str, Any] | None]], int]:
     batch_items, batch_raw_end = payload
     tok = _WORKER_STATE["tokenizer"]
     specs: tuple[CorpusSourceSpec, ...] = _WORKER_STATE["specs"]
@@ -753,7 +759,8 @@ def _worker_scrub_and_tokenize_batch(
     eos_id: int = _WORKER_STATE["eos_id"]
 
     valid_texts: list[str] = []
-    for spec_idx, row in batch_items:
+    valid_meta: list[tuple[str, dict[str, Any] | None]] = []
+    for spec_idx, row, skey, row_cursor in batch_items:
         text = _extract_and_filter_row(
             row,
             specs[spec_idx],
@@ -767,9 +774,31 @@ def _worker_scrub_and_tokenize_batch(
         ):
             continue
         valid_texts.append(text)
+        valid_meta.append((skey, row_cursor))
 
-    token_docs = _batch_tokenize_texts(valid_texts, tok, eos_id)
-    return token_docs, len(valid_texts), batch_raw_end
+    if not valid_texts:
+        return [], [], batch_raw_end
+
+    if hasattr(tok, "encode_batch") and not callable(tok):
+        encoded_batch = tok.encode_batch(valid_texts, add_special_tokens=False)
+        input_ids_batch = [enc.ids if hasattr(enc, "ids") else enc for enc in encoded_batch]
+    elif callable(tok):
+        encoded = tok(valid_texts, add_special_tokens=False, truncation=False)
+        input_ids_batch = encoded["input_ids"]
+    else:
+        input_ids_batch = [tok.encode(t, add_special_tokens=False) for t in valid_texts]
+
+    token_docs: list[list[int]] = []
+    kept_meta: list[tuple[str, dict[str, Any] | None]] = []
+    for raw_ids, meta in zip(input_ids_batch, valid_meta):
+        ids = list(raw_ids) if isinstance(raw_ids, list) else [int(t) for t in raw_ids]
+        if not ids:
+            continue
+        if ids[-1] != eos_id:
+            ids.append(eos_id)
+        token_docs.append(ids)
+        kept_meta.append(meta)
+    return token_docs, kept_meta, batch_raw_end
 
 
 def _source_key(spec: CorpusSourceSpec, idx: int) -> str:
@@ -789,37 +818,176 @@ def _iter_weighted_raw_batches(
     batch_size: int = 1024,
     raw_skip_documents: int = 0,
     source_offsets: Mapping[str, int] | None = None,
+    cursors: Mapping[str, Mapping[str, Any]] | None = None,
+    prefetch_dir: str | Path | None = None,
     seed: int = 42,
     hf_token: str | None = None,
     loader_fn: Callable[..., Any] | None = None,
-    on_source_offsets: Callable[[dict[str, int]], None] | None = None,
-) -> Iterator[tuple[list[tuple[int, dict[str, Any]]], int]]:
-    """Concurrently prefetch each weighted HF source on background threads and yield raw batches."""
+    hf_api: Any = None,
+) -> Iterator[tuple[list[tuple[int, dict[str, Any], str, dict[str, Any] | None]], int, dict[str, int]]]:
+    """Concurrently prefetch each weighted Parquet source (O(1) resume) and yield raw batches."""
+    token = _resolve_hf_token(hf_token)
+    target_batch = max(1, int(batch_size))
+
+    # Production O(1) ParquetFile + SingleFilePrefetcher path (when loader_fn is None)
+    if loader_fn is None:
+        pf_root = (
+            Path(prefetch_dir).expanduser().resolve()
+            if prefetch_dir is not None
+            else Path(os.environ.get("TMPDIR", "/tmp")) / f"qna_prefetch_{os.getpid()}"
+        )
+        prefetcher = SingleFilePrefetcher(pf_root, token)
+        readers: list[tuple[int, str, CorpusSourceSpec, QnaParquetDomainReader]] = []
+        for spec_idx, spec in enumerate(sources):
+            if spec.weight <= 0:
+                continue
+            skey = _source_key(spec, spec_idx)
+            cur = (cursors or {}).get(skey)
+            if cur and bool(cur.get("exhausted", False)):
+                continue
+            _rev, entries = discover_source_parquet_files(
+                spec.repo_id,
+                config_name=spec.config_name,
+                data_dir=spec.data_dir,
+                split=spec.split,
+                token=token,
+                local_files=spec.local_files,
+                hf_api=hf_api,
+            )
+            if not entries:
+                continue
+            reader = QnaParquetDomainReader(
+                source_key=skey,
+                repo_id=spec.repo_id,
+                files=entries,
+                text_columns=spec.text_columns,
+                format_messages=spec.format_messages,
+                cursor=cur,
+                batch_size=max(128, min(target_batch, 1024)),
+                prefetcher=prefetcher,
+            )
+            if not reader.exhausted:
+                readers.append((spec_idx, skey, spec, reader))
+
+        if not readers:
+            return
+
+        stop_event = threading.Event()
+        source_queues: list[queue.Queue[tuple[list[dict[str, Any]], list[dict[str, Any]]] | BaseException | None]] = [
+            queue.Queue(maxsize=4) for _ in readers
+        ]
+
+        def _parquet_reader_loop(
+            q_out: queue.Queue[tuple[list[dict[str, Any]], list[dict[str, Any]]] | BaseException | None],
+            reader: QnaParquetDomainReader,
+        ) -> None:
+            try:
+                while not stop_event.is_set():
+                    nxt = reader.next_batch()
+                    if nxt is None:
+                        break
+                    while not stop_event.is_set():
+                        try:
+                            q_out.put(nxt, timeout=0.2)
+                            break
+                        except queue.Full:
+                            continue
+            except BaseException as exc:
+                q_out.put(exc)
+            finally:
+                q_out.put(None)
+
+        threads: list[threading.Thread] = []
+        for (spec_idx, _skey, _spec, reader), q_out in zip(readers, source_queues):
+            t = threading.Thread(
+                target=_parquet_reader_loop,
+                args=(q_out, reader),
+                name=f"qna-pq-{spec_idx}",
+                daemon=True,
+            )
+            t.start()
+            threads.append(t)
+
+        active: list[tuple[int, str, CorpusSourceSpec, queue.Queue[tuple[list[dict[str, Any]], list[dict[str, Any]]] | BaseException | None]]] = [
+            (spec_idx, skey, spec, q_out)
+            for (spec_idx, skey, spec, _r), q_out in zip(readers, source_queues)
+        ]
+        local_bufs: list[deque[tuple[dict[str, Any], dict[str, Any]]]] = [deque() for _ in active]
+        rng = random.Random(int(seed))
+        raw_consumed = int(raw_skip_documents)
+        current_offsets = dict(source_offsets or {})
+        missing_col_counts = [0] * len(active)
+        valid_per_source = [0] * len(active)
+        batch: list[tuple[int, dict[str, Any], str, dict[str, Any] | None]] = []
+
+        try:
+            while active:
+                weights = [spec.weight for _idx, _k, spec, _q in active]
+                pos = rng.choices(range(len(active)), weights=weights, k=1)[0]
+                spec_idx, skey, spec, q_out = active[pos]
+
+                while not local_bufs[pos]:
+                    chunk = q_out.get()
+                    if chunk is None:
+                        active.pop(pos)
+                        local_bufs.pop(pos)
+                        missing_col_counts.pop(pos)
+                        valid_per_source.pop(pos)
+                        break
+                    if isinstance(chunk, BaseException):
+                        raise chunk
+                    rows, r_cursors = chunk
+                    local_bufs[pos].extend(zip(rows, r_cursors))
+                else:
+                    row, row_cursor = local_bufs[pos].popleft()
+                    raw_consumed += 1
+                    current_offsets[skey] = current_offsets.get(skey, 0) + 1
+                    if not isinstance(row, Mapping):
+                        continue
+                    if not spec.format_messages and not any(col in row for col in spec.text_columns):
+                        missing_col_counts[pos] += 1
+                        if missing_col_counts[pos] >= 10 and valid_per_source[pos] == 0:
+                            raise ValueError(
+                                f"Dataset {spec.repo_id!r} rows contain none of expected columns "
+                                f"{spec.text_columns}; observed keys: {sorted(row.keys())}."
+                            )
+                        continue
+
+                    missing_col_counts[pos] = 0
+                    valid_per_source[pos] += 1
+                    batch.append((spec_idx, dict(row), skey, row_cursor))
+                    if len(batch) >= target_batch:
+                        yield batch, raw_consumed, dict(current_offsets)
+                        batch = []
+
+            if batch:
+                yield batch, raw_consumed, dict(current_offsets)
+        finally:
+            stop_event.set()
+            for q_out in source_queues:
+                while not q_out.empty():
+                    try:
+                        q_out.get_nowait()
+                    except queue.Empty:
+                        break
+            for t in threads:
+                t.join(timeout=1.0)
+        return
+
+    # Mock / loader_fn path for offline unit tests
     opened: list[tuple[int, str, CorpusSourceSpec, Iterator[Mapping[str, Any]]]] = []
     for spec_idx, spec in enumerate(sources):
         if spec.weight <= 0:
             continue
         skey = _source_key(spec, spec_idx)
-        if (
-            spec.repo_id == SMOLTALK2_REPO
-            and loader_fn is None
-            and spec.config_name in {"Mid", "SFT", "Preference"}
-        ):
-            ds_iter = _open_smoltalk2_rows(
-                spec.config_name,
-                split=None if spec.split == "train" else spec.split,
-                hf_token=hf_token,
-            )
-            opened.append((spec_idx, skey, spec, ds_iter))
-        else:
-            ds = _open_streaming_dataset(spec, hf_token=hf_token, loader_fn=loader_fn)
-            opened.append((spec_idx, skey, spec, iter(ds)))
+        ds = _open_streaming_dataset(spec, hf_token=token, loader_fn=loader_fn)
+        opened.append((spec_idx, skey, spec, iter(ds)))
 
     if not opened:
         return
 
     stop_event = threading.Event()
-    source_queues: list[queue.Queue[list[Any] | BaseException | None]] = [
+    source_queues_m: list[queue.Queue[list[Any] | BaseException | None]] = [
         queue.Queue(maxsize=8) for _ in opened
     ]
     per_source_skip = {
@@ -863,8 +1031,8 @@ def _iter_weighted_raw_batches(
         finally:
             q_out.put(None)
 
-    threads: list[threading.Thread] = []
-    for (spec_idx, skey, _spec, it), q_out in zip(opened, source_queues):
+    threads_m: list[threading.Thread] = []
+    for (spec_idx, skey, _spec, it), q_out in zip(opened, source_queues_m):
         t = threading.Thread(
             target=_source_reader,
             args=(q_out, it, per_source_skip[skey] if has_per_source_offsets else 0),
@@ -872,73 +1040,72 @@ def _iter_weighted_raw_batches(
             daemon=True,
         )
         t.start()
-        threads.append(t)
+        threads_m.append(t)
 
-    active: list[tuple[int, str, CorpusSourceSpec, queue.Queue[list[Any] | BaseException | None]]] = [
+    active_m: list[tuple[int, str, CorpusSourceSpec, queue.Queue[list[Any] | BaseException | None]]] = [
         (spec_idx, skey, spec, q_out)
-        for (spec_idx, skey, spec, _it), q_out in zip(opened, source_queues)
+        for (spec_idx, skey, spec, _it), q_out in zip(opened, source_queues_m)
     ]
-    local_bufs: list[deque[Any]] = [deque() for _ in active]
-    rng = random.Random(int(seed))
-    raw_consumed = int(raw_skip_documents) if has_per_source_offsets else 0
-    current_offsets = dict(per_source_skip)
-    missing_col_counts = [0] * len(active)
-    valid_per_source = [0] * len(active)
-    batch: list[tuple[int, dict[str, Any]]] = []
-    target_batch = max(1, int(batch_size))
+    local_bufs_m: list[deque[Any]] = [deque() for _ in active_m]
+    rng_m = random.Random(int(seed))
+    raw_consumed_m = int(raw_skip_documents) if has_per_source_offsets else 0
+    current_offsets_m = dict(per_source_skip)
+    missing_col_counts_m = [0] * len(active_m)
+    valid_per_source_m = [0] * len(active_m)
+    batch_m: list[tuple[int, dict[str, Any], str, dict[str, Any] | None]] = []
 
     try:
-        while active:
-            weights = [spec.weight for _idx, _k, spec, _q in active]
-            pos = rng.choices(range(len(active)), weights=weights, k=1)[0]
-            spec_idx, skey, spec, q_out = active[pos]
+        while active_m:
+            weights = [spec.weight for _idx, _k, spec, _q in active_m]
+            pos = rng_m.choices(range(len(active_m)), weights=weights, k=1)[0]
+            spec_idx, skey, spec, q_out = active_m[pos]
 
-            while not local_bufs[pos]:
+            while not local_bufs_m[pos]:
                 chunk = q_out.get()
                 if chunk is None:
-                    active.pop(pos)
-                    local_bufs.pop(pos)
-                    missing_col_counts.pop(pos)
-                    valid_per_source.pop(pos)
+                    active_m.pop(pos)
+                    local_bufs_m.pop(pos)
+                    missing_col_counts_m.pop(pos)
+                    valid_per_source_m.pop(pos)
                     break
                 if isinstance(chunk, BaseException):
                     raise chunk
-                local_bufs[pos].extend(chunk)
+                local_bufs_m[pos].extend(chunk)
             else:
-                row = local_bufs[pos].popleft()
-                raw_consumed += 1
-                current_offsets[skey] = current_offsets.get(skey, 0) + 1
-                if not has_per_source_offsets and raw_consumed <= int(raw_skip_documents):
+                row = local_bufs_m[pos].popleft()
+                raw_consumed_m += 1
+                current_offsets_m[skey] = current_offsets_m.get(skey, 0) + 1
+                if not has_per_source_offsets and raw_consumed_m <= int(raw_skip_documents):
                     continue
                 if not isinstance(row, Mapping):
                     continue
                 if not spec.format_messages and not any(col in row for col in spec.text_columns):
-                    missing_col_counts[pos] += 1
-                    if missing_col_counts[pos] >= 10 and valid_per_source[pos] == 0:
+                    missing_col_counts_m[pos] += 1
+                    if missing_col_counts_m[pos] >= 10 and valid_per_source_m[pos] == 0:
                         raise ValueError(
                             f"Dataset {spec.repo_id!r} rows contain none of expected columns "
                             f"{spec.text_columns}; observed keys: {sorted(row.keys())}."
                         )
                     continue
 
-                missing_col_counts[pos] = 0
-                valid_per_source[pos] += 1
-                batch.append((spec_idx, dict(row)))
-                if len(batch) >= target_batch:
-                    yield batch, raw_consumed, dict(current_offsets)
-                    batch = []
+                missing_col_counts_m[pos] = 0
+                valid_per_source_m[pos] += 1
+                batch_m.append((spec_idx, dict(row), skey, None))
+                if len(batch_m) >= target_batch:
+                    yield batch_m, raw_consumed_m, dict(current_offsets_m)
+                    batch_m = []
 
-        if batch:
-            yield batch, raw_consumed, dict(current_offsets)
+        if batch_m:
+            yield batch_m, raw_consumed_m, dict(current_offsets_m)
     finally:
         stop_event.set()
-        for q_out in source_queues:
+        for q_out in source_queues_m:
             while not q_out.empty():
                 try:
                     q_out.get_nowait()
                 except queue.Empty:
                     break
-        for t in threads:
+        for t in threads_m:
             t.join(timeout=1.0)
 
 
@@ -954,24 +1121,30 @@ def stream_tokenized_documents_parallel(
     skip_documents: int = 0,
     raw_skip_documents: int = 0,
     source_offsets: Mapping[str, int] | None = None,
+    cursors: Mapping[str, Mapping[str, Any]] | None = None,
+    prefetch_dir: str | Path | None = None,
     seed: int = 42,
     hf_token: str | None = None,
     loader_fn: Callable[..., Any] | None = None,
+    hf_api: Any = None,
     enable_quality_filters: bool = True,
     decontaminate_eval: bool = False,
     eval_path: str | Path | None = DEFAULT_EVAL_BENCHMARK_PATH,
     on_document_seen: Callable[[int], None] | None = None,
     on_raw_document_consumed: Callable[[int], None] | None = None,
     on_source_offsets: Callable[[dict[str, int]], None] | None = None,
+    on_doc_cursor: Callable[[str, dict[str, Any], int], None] | None = None,
 ) -> Iterator[list[int]]:
-    """Prefetch HF stream batches asynchronously, scrub/tokenize across workers, and yield token docs."""
+    """Prefetch HF Parquet batches asynchronously, scrub/tokenize across workers, and yield token docs."""
     specs = tuple(sources)
     if not specs:
         return
 
-    prefetch_q: queue.Queue[tuple[list[tuple[int, dict[str, Any]]], int, dict[str, int]] | BaseException | None] = (
-        queue.Queue(maxsize=max(8, int(workers) * 3))
-    )
+    prefetch_q: queue.Queue[
+        tuple[list[tuple[int, dict[str, Any], str, dict[str, Any] | None]], int, dict[str, int]]
+        | BaseException
+        | None
+    ] = queue.Queue(maxsize=max(8, int(workers) * 3))
     stop_event = threading.Event()
 
     def _prefetch_loop() -> None:
@@ -981,10 +1154,12 @@ def stream_tokenized_documents_parallel(
                 batch_size=doc_batch_size,
                 raw_skip_documents=raw_skip_documents,
                 source_offsets=source_offsets,
+                cursors=cursors,
+                prefetch_dir=prefetch_dir,
                 seed=seed,
                 hf_token=hf_token,
                 loader_fn=loader_fn,
-                on_source_offsets=on_source_offsets,
+                hf_api=hf_api,
             ):
                 if stop_event.is_set():
                     break
@@ -1002,7 +1177,9 @@ def stream_tokenized_documents_parallel(
     prefetch_thread = threading.Thread(target=_prefetch_loop, name="qna-stream-prefetch", daemon=True)
     prefetch_thread.start()
 
-    def _next_prefetched() -> tuple[list[tuple[int, dict[str, Any]]], int, dict[str, int]] | None:
+    def _next_prefetched() -> (
+        tuple[list[tuple[int, dict[str, Any], str, dict[str, Any] | None]], int, dict[str, int]] | None
+    ):
         item = prefetch_q.get()
         if item is None:
             return None
@@ -1044,15 +1221,17 @@ def stream_tokenized_documents_parallel(
                     if not inflight:
                         break
                     fut, batch_offsets = inflight.popleft()
-                    token_docs, kept_count, batch_raw_end = fut.result()
+                    token_docs, kept_meta, batch_raw_end = fut.result()
                     if on_raw_document_consumed is not None:
                         on_raw_document_consumed(batch_raw_end)
                     if on_source_offsets is not None:
                         on_source_offsets(batch_offsets)
-                    for doc_ids in token_docs:
+                    for doc_ids, (skey, row_cursor) in zip(token_docs, kept_meta):
                         seen_total += 1
                         if on_document_seen is not None:
                             on_document_seen(seen_total)
+                        if on_doc_cursor is not None and row_cursor is not None:
+                            on_doc_cursor(skey, row_cursor, len(doc_ids))
                         if int(raw_skip_documents) == 0 and seen_total <= int(skip_documents):
                             continue
                         emitted_total += 1
@@ -1069,7 +1248,8 @@ def stream_tokenized_documents_parallel(
                     break
                 batch_items, batch_raw_end, batch_offsets = nxt
                 valid_texts: list[str] = []
-                for spec_idx, row in batch_items:
+                valid_meta: list[tuple[str, dict[str, Any] | None]] = []
+                for spec_idx, row, skey, row_cursor in batch_items:
                     text = _extract_and_filter_row(
                         row,
                         specs[spec_idx],
@@ -1083,15 +1263,18 @@ def stream_tokenized_documents_parallel(
                     ):
                         continue
                     valid_texts.append(text)
+                    valid_meta.append((skey, row_cursor))
                 token_docs = _batch_tokenize_texts(valid_texts, tokenizer, eos_id)
                 if on_raw_document_consumed is not None:
                     on_raw_document_consumed(batch_raw_end)
                 if on_source_offsets is not None:
                     on_source_offsets(batch_offsets)
-                for doc_ids in token_docs:
+                for doc_ids, (skey, row_cursor) in zip(token_docs, valid_meta):
                     seen_total += 1
                     if on_document_seen is not None:
                         on_document_seen(seen_total)
+                    if on_doc_cursor is not None and row_cursor is not None:
+                        on_doc_cursor(skey, row_cursor, len(doc_ids))
                     if int(raw_skip_documents) == 0 and seen_total <= int(skip_documents):
                         continue
                     emitted_total += 1
@@ -1842,6 +2025,7 @@ def main(argv: list[str] | None = None) -> int:
         "seen_documents": 0,
         "raw_documents_consumed": 0,
         "source_offsets": {},
+        "cursors": {},
         "committed_shards": [],
     }
     if not args.fresh_start:
@@ -1869,6 +2053,16 @@ def main(argv: list[str] | None = None) -> int:
     skip_docs = int(cursor["seen_documents"])
     raw_skip = int(cursor.get("raw_documents_consumed", 0))
     init_source_offsets: dict[str, int] = dict(cursor.get("source_offsets") or {})
+    init_cursors: dict[str, dict[str, Any]] = {
+        str(k): dict(v) for k, v in (cursor.get("cursors") or {}).items()
+    }
+    if init_cursors:
+        summary_cur = " | ".join(
+            f"{k}(f={v.get('file_idx', 0)},rg={v.get('row_group', 0)},off={v.get('row_offset', 0)})"
+            for k, v in sorted(init_cursors.items())
+        )
+        print(f"[qna-resume:{args.stage}] O(1) Parquet cursors: {summary_cur}", flush=True)
+
     prev_tokens = int(cursor["total_tokens"])
     if args.max_total_tokens is not None and prev_tokens >= int(args.max_total_tokens):
         print(f"[qna-data:{args.stage}] target tokens already reached ({prev_tokens:,}).", flush=True)
@@ -1881,9 +2075,11 @@ def main(argv: list[str] | None = None) -> int:
         "latest_seen": skip_docs,
         "latest_raw": raw_skip,
         "latest_offsets": dict(init_source_offsets),
+        "latest_cursors": {k: dict(v) for k, v in init_cursors.items()},
         "committed_seen": skip_docs,
         "committed_raw": raw_skip,
         "committed_offsets": dict(init_source_offsets),
+        "committed_cursors": {k: dict(v) for k, v in init_cursors.items()},
     }
 
     def _on_seen(count: int) -> None:
@@ -1895,18 +2091,34 @@ def main(argv: list[str] | None = None) -> int:
     def _on_offsets(offsets: dict[str, int]) -> None:
         progress["latest_offsets"] = dict(offsets)
 
+    def _on_doc_cursor(skey: str, row_cursor: dict[str, Any], tok_len: int) -> None:
+        prev_c = progress["latest_cursors"].get(skey) or {}
+        progress["latest_cursors"][skey] = {
+            "exhausted": bool(row_cursor.get("exhausted", False)),
+            "file_idx": int(row_cursor.get("file_idx", 0)),
+            "row_group": int(row_cursor.get("row_group", 0)),
+            "row_offset": int(row_cursor.get("row_offset", 0)),
+            "tokens_emitted": int(prev_c.get("tokens_emitted", 0)) + int(tok_len),
+        }
+
     def _track_committed(stream_iter: Iterable[Any]) -> Iterator[Any]:
         it = iter(stream_iter)
         while True:
             progress["committed_seen"] = progress["latest_seen"]
             progress["committed_raw"] = progress["latest_raw"]
             progress["committed_offsets"] = dict(progress["latest_offsets"])
+            progress["committed_cursors"] = {
+                k: dict(v) for k, v in progress["latest_cursors"].items()
+            }
             try:
                 item = next(it)
             except StopIteration:
                 progress["committed_seen"] = progress["latest_seen"]
                 progress["committed_raw"] = progress["latest_raw"]
                 progress["committed_offsets"] = dict(progress["latest_offsets"])
+                progress["committed_cursors"] = {
+                    k: dict(v) for k, v in progress["latest_cursors"].items()
+                }
                 return
             yield item
 
@@ -1933,6 +2145,7 @@ def main(argv: list[str] | None = None) -> int:
             seen_documents=progress["committed_seen"],
             raw_documents_consumed=progress["committed_raw"],
             source_offsets=dict(progress["committed_offsets"]),
+            cursors={k: dict(v) for k, v in progress["committed_cursors"].items()},
             committed_shards=committed_shards,
             cache_dir=Path(args.output_dir).expanduser().resolve() / ".hf_cache",
         )
@@ -1961,6 +2174,7 @@ def main(argv: list[str] | None = None) -> int:
         log_interval_seconds=args.log_interval_seconds,
         uploader=uploader,
     )
+    prefetch_dir = Path(args.output_dir).expanduser().resolve() / ".prefetch"
 
     try:
         if args.stage == "stage1":
@@ -1982,9 +2196,11 @@ def main(argv: list[str] | None = None) -> int:
                         workers=workers,
                         doc_batch_size=doc_batch_size,
                         max_total_documents=effective_max_docs,
-                        skip_documents=0 if (raw_skip > 0 or init_source_offsets) else skip_docs,
+                        skip_documents=0 if (raw_skip > 0 or init_source_offsets or init_cursors) else skip_docs,
                         raw_skip_documents=raw_skip,
                         source_offsets=init_source_offsets,
+                        cursors=init_cursors,
+                        prefetch_dir=prefetch_dir,
                         seed=args.seed,
                         hf_token=args.hf_token,
                         enable_quality_filters=args.enable_quality_filters,
@@ -1992,6 +2208,7 @@ def main(argv: list[str] | None = None) -> int:
                         on_document_seen=_on_seen,
                         on_raw_document_consumed=_on_raw,
                         on_source_offsets=_on_offsets,
+                        on_doc_cursor=_on_doc_cursor,
                     )
                 )
             summary: PackedShardSummary = pack_token_documents_to_shards(
@@ -2037,9 +2254,11 @@ def main(argv: list[str] | None = None) -> int:
                             if args.max_docs_per_source is not None
                             else args.max_conversations
                         ),
-                        skip_documents=0 if (raw_skip > 0 or init_source_offsets) else skip_docs,
+                        skip_documents=0 if (raw_skip > 0 or init_source_offsets or init_cursors) else skip_docs,
                         raw_skip_documents=raw_skip,
                         source_offsets=init_source_offsets,
+                        cursors=init_cursors,
+                        prefetch_dir=prefetch_dir,
                         seed=args.seed,
                         hf_token=args.hf_token,
                         enable_quality_filters=args.enable_quality_filters,
@@ -2048,6 +2267,7 @@ def main(argv: list[str] | None = None) -> int:
                         on_document_seen=_on_seen,
                         on_raw_document_consumed=_on_raw,
                         on_source_offsets=_on_offsets,
+                        on_doc_cursor=_on_doc_cursor,
                     )
                 )
             summary = pack_token_documents_to_shards(
