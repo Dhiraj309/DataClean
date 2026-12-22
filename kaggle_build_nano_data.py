@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Thin optional Kaggle shim that loads HF_TOKEN from Kaggle Secrets if unset.
 
-Forwards all CLI arguments (``--config``, ``--set``, ``--synthetic-smoke``)
-directly to ``nano_prepare_data.main``.
+Logs which source supplied ``HF_TOKEN`` (env vs Kaggle Secrets vs missing — never
+the value) before forwarding all CLI arguments to ``nano_prepare_data.main``.
 """
 
 from __future__ import annotations
@@ -18,21 +18,24 @@ os.environ.setdefault("TPU_SKIP_MDS_QUERY", "1")
 import nano_prepare_data
 
 
-def _ensure_kaggle_hf_token() -> None:
+def _ensure_kaggle_hf_token() -> str:
     if os.environ.get("HF_TOKEN"):
-        return
+        return "env:HF_TOKEN"
     try:
         from kaggle_secrets import UserSecretsClient  # type: ignore[import-not-found]
 
         secret = UserSecretsClient().get_secret("HF_TOKEN")
         if secret:
             os.environ["HF_TOKEN"] = str(secret)
+            return "kaggle_secrets:HF_TOKEN"
     except Exception:
         pass
+    return "missing"
 
 
 def main(argv: list[str] | None = None) -> int:
-    _ensure_kaggle_hf_token()
+    source = _ensure_kaggle_hf_token()
+    print(f"[kaggle_shim] HF_TOKEN source={source}", flush=True)
     return nano_prepare_data.main(list(sys.argv[1:] if argv is None else argv))
 
 

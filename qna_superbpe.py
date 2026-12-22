@@ -9,10 +9,17 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 import json
+import logging
 from pathlib import Path
 import time
 from typing import Any
 import unicodedata
+
+try:
+    from nano_logging import log_stage as _log_stage
+except ImportError:  # pragma: no cover - fallback when imported standalone
+    def _log_stage(stage: str, message: str, *, level: int = logging.INFO, exc_info: bool = False) -> None:
+        print(f"[{stage}] {message}", flush=True)
 
 PAD_TOKEN = "<|pad|>"
 BOS_TOKEN = "<|bos|>"
@@ -224,6 +231,11 @@ def build_qna_superbpe_tokenizer(
         stage1_vocab_size = min(vocab_size - 1, len(QNA_SPECIAL_TOKENS) + 256)
 
     # Stage 1: standard whitespace-isolated ByteLevel BPE
+    t_s1 = time.monotonic()
+    _log_stage(
+        "TOKENIZER",
+        f"Stage1 START docs={len(corpus)} target_vocab={stage1_vocab_size} min_freq={min_frequency}",
+    )
     s1_backend = Tokenizer(models.BPE(unk_token=UNK_TOKEN))
     s1_backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
     s1_backend.decoder = decoders.ByteLevel()
@@ -242,6 +254,10 @@ def build_qna_superbpe_tokenizer(
         tuple(m.split(" ", 1)) if isinstance(m, str) else (m[0], m[1])
         for m in raw_merges
     ]
+    _log_stage(
+        "TOKENIZER",
+        f"Stage1 END vocab={len(vocab)} merges={len(merges)} elapsed_s={time.monotonic() - t_s1:.2f}",
+    )
 
     # Stage 2: relax whitespace barrier and train remaining merges in Rust by mapping
     # each non-special Stage-1 token ID to a unique Supplementary PUA-A codepoint
@@ -276,6 +292,11 @@ def build_qna_superbpe_tokenizer(
 
     num_new_merges = max(0, vocab_size - len(vocab))
     if pua_segments and num_new_merges > 0:
+        t_s2 = time.monotonic()
+        _log_stage(
+            "TOKENIZER",
+            f"Stage2(Rust-PUA) START segments={len(pua_segments)} new_merges_target={num_new_merges}",
+        )
         s2_rust = Tokenizer(models.BPE())
         s2_rust.pre_tokenizer = pre_tokenizers.Split(pattern="\n", behavior="removed")
         s2_rust_trainer = trainers.BpeTrainer(
@@ -286,6 +307,10 @@ def build_qna_superbpe_tokenizer(
         s2_rust.train_from_iterator(pua_segments, trainer=s2_rust_trainer)
 
         s2_rust_json = json.loads(s2_rust.to_str())
+        _log_stage(
+            "TOKENIZER",
+            f"Stage2(Rust-PUA) END raw_merges={len(s2_rust_json['model']['merges'])} elapsed_s={time.monotonic() - t_s2:.2f}",
+        )
         s2_raw_merges = s2_rust_json["model"]["merges"]
         pua_to_tok: dict[str, str] = {
             chr(PUA_BASE + tid): tok_str for tid, tok_str in id_to_tok.items()
@@ -435,12 +460,14 @@ def run_tokenizer_sweep(
             "special_token_count": len(special_ids),
         }
         results[name] = entry
-        print(
-            f"[tokenizer_sweep] {name}: vocab={entry['vocab_actual']} "
+        _log_stage(
+            "TOKENIZER",
+            f"variant={name} vocab={entry['vocab_actual']} "
             f"xws_merges={entry['cross_whitespace_merges']} "
             f"bytes/tok={entry['heldout_bytes_per_token']:.4f} "
             f"rt_exact={roundtrip_exact} rt_nfc={roundtrip_nfc} "
-            f"special_ok={special_ok} t={elapsed:.2f}s"
+            f"special_ok={special_ok} elapsed_s={elapsed:.2f} "
+            f"out_dir={tok_out}",
         )
 
     payload = {

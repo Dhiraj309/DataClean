@@ -294,3 +294,54 @@ def test_nano_prepare_data_synthetic_smoke_val_parity(
     for other_dir in ("midtrain", "anneal", "sft", "pref", "rl"):
         assert not (out_dir / other_dir).exists()
 
+    # Native logging assertions: log file exists with START/END for every stage.
+    logs_dir = out_dir / "logs"
+    log_files = sorted(logs_dir.glob("ablation_*.log"))
+    assert len(log_files) == 1
+    log_text = log_files[0].read_text(encoding="utf-8")
+    assert log_text.strip()
+    assert secret_sentinel not in log_text
+    for tag in ("CONFIG", "SCRUB", "TOKENIZER", "VAL_PACK", "TRAIN_PACK", "SUMMARY"):
+        assert f"[{tag}]" in log_text and f"[{tag}] [pid=" in log_text
+        assert f"[{tag}]" in log_text
+    assert "[CONFIG]" in log_text and "START" in log_text and "END elapsed_s=" in log_text
+    import threading
+    assert not any(t.name == "nano-heartbeat" and t.is_alive() for t in threading.enumerate())
+
+
+def test_nano_logging_redaction_and_config_knobs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from nano_config import load_nano_config
+    from nano_logging import HeartbeatMonitor, flush_and_close_file_handler, log_stage, setup_nano_logging
+
+    # Config knobs validate & fail fast on invalid values.
+    ok_cfg = load_nano_config(
+        "configs/ablation_5m_smoke.yaml",
+        overrides=["run.log_level=DEBUG", "run.log_interval_seconds=2.5"],
+    )
+    assert ok_cfg["run"]["log_level"] == "DEBUG"
+    assert ok_cfg["run"]["log_interval_seconds"] == 2.5
+
+    with pytest.raises(ValueError, match="Invalid run.log_level"):
+        load_nano_config("configs/ablation_5m_smoke.yaml", overrides=["run.log_level=VERBOSE"])
+    with pytest.raises(ValueError, match="must be > 0"):
+        load_nano_config("configs/ablation_5m_smoke.yaml", overrides=["run.log_interval_seconds=0"])
+
+    fake_token = "hf_fake_secret_token_987654321"
+    monkeypatch.setenv("HF_TOKEN", fake_token)
+    _, log_path = setup_nano_logging(tmp_path, "redaction_test", log_level="INFO", log_interval_seconds=1.0)
+    hb = HeartbeatMonitor(tmp_path, interval_seconds=0.5)
+    hb.emit_once()
+    log_stage("CONFIG", f"Attempting leak token={fake_token} auth=Bearer should_redact_me")
+    flush_and_close_file_handler()
+
+    stdout_out = capsys.readouterr().out
+    file_out = log_path.read_text(encoding="utf-8")
+    for text in (stdout_out, file_out):
+        assert fake_token not in text
+        assert "should_redact_me" not in text
+        assert "[REDACTED]" in text
+        assert "[HEARTBEAT]" in text
+
+

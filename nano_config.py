@@ -25,6 +25,7 @@ VALID_STAGES: frozenset[str] = frozenset(
 VALID_UNICODE_NORMS: frozenset[str] = frozenset({"NFC", "NFKC", "NFD", "NFKD", "none"})
 VALID_MOJIBAKE_MODES: frozenset[str] = frozenset({"conditional_ftfy", "off"})
 VALID_DTYPES: frozenset[str] = frozenset({"uint16", "uint32"})
+VALID_LOG_LEVELS: frozenset[str] = frozenset({"DEBUG", "INFO", "WARNING", "ERROR"})
 REQUIRED_SECTIONS: tuple[str, ...] = (
     "run",
     "sources",
@@ -37,7 +38,19 @@ REQUIRED_SECTIONS: tuple[str, ...] = (
 )
 
 _ALLOWED_SECTION_KEYS: dict[str, frozenset[str]] = {
-    "run": frozenset({"stage", "seed", "output_dir", "target_tokens", "max_docs", "workers", "batch_size"}),
+    "run": frozenset(
+        {
+            "stage",
+            "seed",
+            "output_dir",
+            "target_tokens",
+            "max_docs",
+            "workers",
+            "batch_size",
+            "log_level",
+            "log_interval_seconds",
+        }
+    ),
     "scrubber": frozenset(
         {
             "unicode_norm",
@@ -241,6 +254,19 @@ def _validate_config(cfg: dict[str, Any]) -> dict[str, Any]:
         _require_int(run["workers"], "run.workers", min_val=1)
     if "batch_size" in run and run["batch_size"] is not None:
         _require_int(run["batch_size"], "run.batch_size", min_val=1)
+    if "log_level" in run and run["log_level"] is not None:
+        lvl = str(run["log_level"]).upper()
+        if not isinstance(run["log_level"], str) or lvl not in VALID_LOG_LEVELS:
+            raise ValueError(
+                f"Invalid run.log_level {run['log_level']!r}; expected one of {sorted(VALID_LOG_LEVELS)}."
+            )
+        run["log_level"] = lvl
+    if "log_interval_seconds" in run and run["log_interval_seconds"] is not None:
+        _require_num(run["log_interval_seconds"], "run.log_interval_seconds")
+        if float(run["log_interval_seconds"]) <= 0.0:
+            raise ValueError(
+                f"run.log_interval_seconds must be > 0, got {run['log_interval_seconds']}."
+            )
 
     # sources
     sources = cfg["sources"]
