@@ -51,7 +51,7 @@ from nano_scrubber import (
     clean_nano_document,
     text_dedup_hash,
 )
-from qna_parquet_stream import QnaParquetDomainReader, discover_source_parquet_files
+from qna_parquet_stream import QnaParquetDomainReader, SingleFilePrefetcher, discover_source_parquet_files
 from qna_scrubber import (
     is_allowed_smoltalk2_split,
     strip_think_blocks,
@@ -65,6 +65,7 @@ from qna_shard_writer import (
     load_pack_cursor,
     pack_token_documents_to_shards,
     save_pack_cursor,
+    write_packed_binary_shard,
 )
 from qna_superbpe import (
     ASSISTANT_TOKEN,
@@ -330,46 +331,64 @@ def _iter_source_rows_with_cursor(
     hf_token: str | None,
     prefetch_root: Path,
     batch_size: int = 512,
+    prefetcher: SingleFilePrefetcher | None = None,
 ) -> Iterator[tuple[dict[str, Any], dict[str, Any]]]:
     """Yield ``(row_dict, cursor_snapshot)`` using O(1) Parquet stream with HF fallback."""
     repo_id = str(spec["repo_id"])
     path_prefix = spec.get("path_prefix")
     source_name = str(spec["name"])
     cfg = spec.get("config")
+    split = str(spec.get("split") or "train")
+    text_col = str(spec.get("text_column") or "").strip()
+    text_columns = [text_col] if text_col else ["text", "content", "document", "passage"]
 
-    # Try Parquet O(1) path first.
+    resolved_repo = repo_id
     entries: list[Any] = []
     try:
-        entries = discover_source_parquet_files(
-            repo_id=repo_id,
-            path_prefix=path_prefix,
+        resolved_repo, entries = discover_source_parquet_files(
+            repo_id,
+            config_name=cfg,
+            data_dir=path_prefix,
+            split=split,
             token=hf_token,
         )
+    except TypeError:
+        raise
     except Exception as exc:
         if repo_id == DEFAULT_FINEWEB_REPO:
-            print(f"[nano_data] Falling back from {DEFAULT_FINEWEB_REPO} to {FALLBACK_FINEWEB_REPO}/{FALLBACK_FINEWEB_CONFIG}: {exc}")
+            log_stage(
+                "STREAM",
+                f"Falling back from {DEFAULT_FINEWEB_REPO} to {FALLBACK_FINEWEB_REPO}/{FALLBACK_FINEWEB_CONFIG}: {exc}",
+            )
             repo_id = FALLBACK_FINEWEB_REPO
             cfg = FALLBACK_FINEWEB_CONFIG
-            path_prefix = f"sample/100BT"
+            path_prefix = "sample/100BT"
             try:
-                entries = discover_source_parquet_files(
-                    repo_id=repo_id,
-                    path_prefix=path_prefix,
+                resolved_repo, entries = discover_source_parquet_files(
+                    repo_id,
+                    config_name=cfg,
+                    data_dir=path_prefix,
+                    split=split,
                     token=hf_token,
                 )
+            except TypeError:
+                raise
             except Exception as exc2:
-                print(f"[nano_data] Fallback Parquet discovery failed: {exc2}")
+                log_stage("STREAM", f"Fallback Parquet discovery failed for {repo_id}: {exc2}")
         else:
-            print(f"[nano_data] Parquet discovery failed for {repo_id}: {exc}")
+            log_stage("STREAM", f"Parquet discovery failed for {repo_id}: {exc}")
 
     if entries:
+        pf = prefetcher if prefetcher is not None else SingleFilePrefetcher(prefetch_root, hf_token)
         reader = QnaParquetDomainReader(
-            domain=source_name,
+            source_key=source_name,
+            repo_id=resolved_repo,
             files=entries,
+            text_columns=text_columns,
+            format_messages=False,
             cursor=dict(cursor_state),
-            prefetch_root=prefetch_root,
-            token=hf_token,
             batch_size=batch_size,
+            prefetcher=pf,
         )
         while True:
             batch = reader.next_batch()
@@ -383,7 +402,7 @@ def _iter_source_rows_with_cursor(
     # Fallback: datasets streaming (honors row_offset skip).
     from datasets import load_dataset
 
-    kwargs: dict[str, Any] = {"split": "train", "streaming": True}
+    kwargs: dict[str, Any] = {"split": split, "streaming": True}
     if hf_token:
         kwargs["token"] = hf_token
     ds = load_dataset(repo_id, cfg, **kwargs) if cfg else load_dataset(repo_id, **kwargs)
@@ -400,6 +419,7 @@ def _iter_source_rows_with_cursor(
             "row_offset": row_idx,
             "tokens_emitted": int(cursor_state.get("tokens_emitted", 0)),
         }
+
 
 
 # ---------------------------------------------------------------------------
@@ -988,10 +1008,69 @@ def _upload_metadata_files(
     )
 
 
-def _sample_and_clean_pretrain_docs(
+def _build_upload_kwargs(
+    *,
+    manifest_paths: Sequence[Path],
+    hf_upload_repo: str | None,
+    hf_path_prefix: str | None,
+    hf_token: str | None,
+    hf_private: bool,
+    compress_zstd: bool,
+    zstd_level: int,
+    cursor_path: Path,
+    stage: str,
+    next_shard_index: int,
+    total_tokens: int,
+    total_documents: int,
+    seen_documents: int,
+    cursors: Mapping[str, Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Build exact kwargs accepted by ``qna_shard_writer.upload_and_prune_shard_batch``."""
+    return {
+        "manifest_paths": list(manifest_paths),
+        "hf_upload_repo": hf_upload_repo,
+        "hf_path_prefix": hf_path_prefix,
+        "hf_token": hf_token,
+        "hf_private": bool(hf_private),
+        "prune_local": True,
+        "compress": "zstd" if compress_zstd else "none",
+        "zstd_level": int(zstd_level),
+        "cursor_path": cursor_path,
+        "remote_cursor_path": default_remote_cursor_path(hf_path_prefix, stage=stage),
+        "stage": stage,
+        "next_shard_index": int(next_shard_index),
+        "total_tokens": int(total_tokens),
+        "total_documents": int(total_documents),
+        "seen_documents": int(seen_documents),
+        "cursors": {k: dict(v) for k, v in cursors.items()},
+    }
+
+
+def _load_saved_tokenizer(load_dir: str | Path, *, expected_vocab_size: int | None = None) -> Any:
+    """Load and validate a locked local tokenizer directory (no retraining)."""
+    from transformers import AutoTokenizer, PreTrainedTokenizerFast
+
+    target = Path(load_dir).expanduser().resolve()
+    tok_json = target / "tokenizer.json"
+    if not tok_json.is_file():
+        raise FileNotFoundError(f"tokenizer.load_from missing tokenizer.json: {tok_json}")
+    try:
+        tok = AutoTokenizer.from_pretrained(str(target), use_fast=True)
+    except Exception:
+        tok = PreTrainedTokenizerFast(tokenizer_file=str(tok_json))
+    validate_qna_tokenizer(tok)
+    if expected_vocab_size is not None and len(tok) != int(expected_vocab_size):
+        log_stage(
+            "TOKENIZER",
+            f"WARNING loaded vocab_size={len(tok)} != config vocab_size={expected_vocab_size}",
+        )
+    log_stage("TOKENIZER", f"LOADED path={target} vocab={len(tok)} eos_id={tok.eos_token_id}")
+    return tok
+
+
+def _iter_interleaved_clean_docs(
     *,
     mix_specs: Sequence[Mapping[str, Any]],
-    max_docs: int,
     scrubber_cfg: Mapping[str, Any],
     hf_token: str | None,
     prefetch_root: Path,
@@ -1004,17 +1083,9 @@ def _sample_and_clean_pretrain_docs(
     seed: int = 42,
     synthetic_prefix: str = "pretrain",
     batch_size: int = 512,
-    log_interval_seconds: float = 15.0,
-) -> list[str]:
-    """Collect cleaned, cross-dataset deduped, and decontaminated documents."""
-    active_specs = [s for s in mix_specs if float(s.get("weight", 0.0)) > 0.0]
-    progress = PeriodicProgress(
-        "SCRUB",
-        total=max_docs,
-        unit="docs",
-        interval_seconds=log_interval_seconds,
-    )
-
+    max_synthetic_docs: int | None = None,
+) -> Iterator[str]:
+    """Yield cleaned, deduped, decontaminated docs via weighted round-robin interleaving."""
     def _accept_cleaned(c: str | None) -> str | None:
         if c is None:
             return None
@@ -1035,89 +1106,363 @@ def _sample_and_clean_pretrain_docs(
         return c
 
     if synthetic_smoke:
-        log_stage("STREAM", f"START synthetic source prefix={synthetic_prefix} target_docs={max_docs}")
-        raw_docs = _generate_synthetic_docs(max_docs * 2, seed=seed, prefix=synthetic_prefix)
-        cleaned_out: list[str] = []
+        cap = int(max_synthetic_docs) if max_synthetic_docs is not None else 100_000
+        raw_docs = _generate_synthetic_docs(cap, seed=seed, prefix=synthetic_prefix)
         for raw in raw_docs:
-            if len(cleaned_out) >= max_docs:
-                break
             c = _clean_doc_from_config(raw, scrubber_cfg, stats=stats)
             kept = _accept_cleaned(c)
             if kept is not None:
-                cleaned_out.append(kept)
-            progress.maybe_log(len(cleaned_out), _format_scrub_summary(stats, exact_dedup=exact_dedup, minhash_dedup=minhash_dedup))
-        progress.maybe_log(len(cleaned_out), _format_scrub_summary(stats, exact_dedup=exact_dedup, minhash_dedup=minhash_dedup), force=True)
-        log_stage("STREAM", f"END synthetic prefix={synthetic_prefix} yielded={len(cleaned_out)}")
-        return cleaned_out
+                yield kept
+        return
 
-    cleaned_out = []
+    active_specs = [s for s in mix_specs if float(s.get("weight", 0.0)) > 0.0]
+    if not active_specs:
+        return
+    prefetcher = SingleFilePrefetcher(prefetch_root, hf_token)
+    iters: dict[str, Iterator[tuple[dict[str, Any], dict[str, Any]]]] = {}
+    weights: dict[str, float] = {}
+    text_cols: dict[str, str] = {}
+    counts: dict[str, int] = {}
+
     for spec in active_specs:
-        target = max(1, int(max_docs * float(spec["weight"])))
         name = str(spec["name"])
-        text_col = str(spec.get("text_column") or "").strip()
         cstate = cursor_map.setdefault(
             name,
             {"exhausted": False, "file_idx": 0, "row_group": 0, "row_offset": 0, "tokens_emitted": 0},
         )
-        log_stage(
-            "STREAM",
-            f"START source={name} repo={spec['repo_id']} config={spec.get('config')} split={spec.get('split')} "
-            f"resume=file:{cstate.get('file_idx', 0)}/rg:{cstate.get('row_group', 0)}/row:{cstate.get('row_offset', 0)} target_docs={target}",
-        )
-        stream_progress = PeriodicProgress(
-            "STREAM",
-            total=target,
-            unit="docs",
-            interval_seconds=log_interval_seconds,
-        )
-        added = 0
-        seen_src = 0
-        for row, next_cursor in _iter_source_rows_with_cursor(
+        if cstate.get("exhausted"):
+            continue
+        iters[name] = _iter_source_rows_with_cursor(
             spec,
             cursor_state=cstate,
             hf_token=hf_token,
             prefetch_root=prefetch_root,
             batch_size=batch_size,
-        ):
-            cursor_map[name] = next_cursor
-            seen_src += 1
-            raw_text: str | None = None
-            if text_col and isinstance(row.get(text_col), str) and row[text_col].strip():
-                raw_text = row[text_col]
-            else:
-                raw_text = _pick_text_column(row)
-            if raw_text is None:
-                stats.seen += 1
-                stats.dropped_empty += 1
-                continue
-            lang, lang_score = _extract_language(row)
-            c = _clean_doc_from_config(
-                raw_text,
-                scrubber_cfg,
-                stats=stats,
-                language=lang,
-                language_score=lang_score,
-            )
-            kept = _accept_cleaned(c)
-            if kept is None:
-                continue
-            cleaned_out.append(kept)
-            added += 1
-            stream_progress.maybe_log(
-                added,
-                f"source={name} seen={seen_src} file={next_cursor.get('file_idx', 0)} rg={next_cursor.get('row_group', 0)}",
-            )
-            progress.maybe_log(
-                len(cleaned_out),
-                _format_scrub_summary(stats, exact_dedup=exact_dedup, minhash_dedup=minhash_dedup),
-            )
-            if added >= target or len(cleaned_out) >= max_docs:
-                break
-        log_stage("STREAM", f"END source={name} seen={seen_src} kept={added}")
-        if len(cleaned_out) >= max_docs:
+            prefetcher=prefetcher,
+        )
+        weights[name] = float(spec["weight"])
+        text_cols[name] = str(spec.get("text_column") or "").strip()
+        counts[name] = 0
+        log_stage(
+            "STREAM",
+            f"START source={name} repo={spec['repo_id']} config={spec.get('config')} split={spec.get('split')} "
+            f"resume=file:{cstate.get('file_idx', 0)}/rg:{cstate.get('row_group', 0)}/row:{cstate.get('row_offset', 0)}",
+        )
+
+    while iters:
+        # Deficit-weighted pick: source with smallest emitted / weight ratio.
+        chosen = min(iters.keys(), key=lambda n: counts[n] / max(1e-9, weights[n]))
+        try:
+            row, next_cursor = next(iters[chosen])
+        except StopIteration:
+            log_stage("STREAM", f"END source={chosen} emitted={counts[chosen]}")
+            cursor_map[chosen]["exhausted"] = True
+            del iters[chosen]
+            continue
+        cursor_map[chosen] = next_cursor
+        tcol = text_cols[chosen]
+        raw_text: str | None = None
+        if tcol and isinstance(row.get(tcol), str) and row[tcol].strip():
+            raw_text = row[tcol]
+        else:
+            raw_text = _pick_text_column(row)
+        if raw_text is None:
+            stats.seen += 1
+            stats.dropped_empty += 1
+            continue
+        lang, lang_score = _extract_language(row)
+        c = _clean_doc_from_config(
+            raw_text,
+            scrubber_cfg,
+            stats=stats,
+            language=lang,
+            language_score=lang_score,
+        )
+        kept = _accept_cleaned(c)
+        if kept is None:
+            continue
+        counts[chosen] += 1
+        yield kept
+
+
+def _sample_and_clean_pretrain_docs(
+    *,
+    mix_specs: Sequence[Mapping[str, Any]],
+    max_docs: int,
+    scrubber_cfg: Mapping[str, Any],
+    hf_token: str | None,
+    prefetch_root: Path,
+    stats: FilterStats,
+    exact_dedup: ExactTextDeduplicator | None,
+    minhash_dedup: BoundedMinHashDeduplicator | None,
+    decontam: Decontaminator | None,
+    cursor_map: dict[str, dict[str, Any]],
+    synthetic_smoke: bool,
+    seed: int = 42,
+    synthetic_prefix: str = "pretrain",
+    batch_size: int = 512,
+    log_interval_seconds: float = 15.0,
+) -> list[str]:
+    """Collect up to ``max_docs`` cleaned, interleaved, deduped, decontaminated docs."""
+    progress = PeriodicProgress("SCRUB", total=max_docs, unit="docs", interval_seconds=log_interval_seconds)
+    out: list[str] = []
+    for doc in _iter_interleaved_clean_docs(
+        mix_specs=mix_specs,
+        scrubber_cfg=scrubber_cfg,
+        hf_token=hf_token,
+        prefetch_root=prefetch_root,
+        stats=stats,
+        exact_dedup=exact_dedup,
+        minhash_dedup=minhash_dedup,
+        decontam=decontam,
+        cursor_map=cursor_map,
+        synthetic_smoke=synthetic_smoke,
+        seed=seed,
+        synthetic_prefix=synthetic_prefix,
+        batch_size=batch_size,
+        max_synthetic_docs=max_docs * 2 if synthetic_smoke else None,
+    ):
+        out.append(doc)
+        progress.maybe_log(len(out), _format_scrub_summary(stats, exact_dedup=exact_dedup, minhash_dedup=minhash_dedup))
+        if len(out) >= max_docs:
             break
-    progress.maybe_log(len(cleaned_out), _format_scrub_summary(stats, exact_dedup=exact_dedup, minhash_dedup=minhash_dedup), force=True)
-    return cleaned_out
+    progress.maybe_log(len(out), _format_scrub_summary(stats, exact_dedup=exact_dedup, minhash_dedup=minhash_dedup), force=True)
+    return out
+
+
+class _IncrementalShardArm:
+    """Bounded-RAM incremental uint16 explicit_v1 shard packer for one tokenizer arm."""
+
+    def __init__(
+        self,
+        *,
+        arm_name: str,
+        tok_dir: Path,
+        vocab_size: int,
+        eos_id: int,
+        output_dir: Path,
+        token_dtype: str,
+        shard_tokens: int,
+        target_tokens: int,
+        stage: str,
+        workers: int,
+        batch_size: int,
+        compress_zstd: bool,
+        zstd_level: int,
+        flush_every_shards: int,
+        flush_interval_seconds: float,
+        cursor_file: Path,
+        cursor_map: dict[str, dict[str, Any]],
+        stats: FilterStats,
+        hf_repo: str | None,
+        hf_path_prefix: str,
+        hf_token: str | None,
+        hf_private: bool,
+        uploader: AsyncShardBatchUploader | None,
+    ) -> None:
+        self.arm_name = arm_name
+        self.tok_dir = tok_dir
+        self.vocab_size = int(vocab_size)
+        self.eos_id = int(eos_id)
+        self.output_dir = output_dir
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        self.token_dtype = token_dtype
+        self.shard_tokens = max(1, int(shard_tokens))
+        self.target_tokens = max(1, int(target_tokens))
+        self.stage = stage
+        self.workers = max(1, int(workers))
+        self.batch_size = max(1, int(batch_size))
+        self.compress_zstd = bool(compress_zstd)
+        self.zstd_level = int(zstd_level)
+        self.flush_every_shards = max(1, int(flush_every_shards))
+        self.flush_interval_seconds = max(0.0, float(flush_interval_seconds))
+        self.cursor_file = cursor_file
+        self.cursor_map = cursor_map
+        self.stats = stats
+        self.hf_repo = hf_repo
+        self.hf_path_prefix = hf_path_prefix
+        self.hf_token = hf_token
+        self.hf_private = hf_private
+        self.uploader = uploader
+
+        self.total_tokens = 0
+        self.total_documents = 0
+        self.shard_index = 0
+        self.manifest_paths: list[Path] = []
+        self._buf_docs: list[list[int]] = []
+        self._buf_tokens = 0
+        self._pending_manifests: list[Path] = []
+        self._last_flush_ts = time.monotonic()
+
+    @property
+    def done(self) -> bool:
+        return self.total_tokens >= self.target_tokens
+
+    def _flush_shard(self) -> None:
+        if not self._buf_docs:
+            return
+        shard_id = f"train_{self.shard_index:05d}"
+        mpath = write_packed_binary_shard(
+            self._buf_docs,
+            self.output_dir,
+            shard_id=shard_id,
+            vocab_size=self.vocab_size,
+            token_dtype=self.token_dtype,
+        )
+        self.manifest_paths.append(mpath)
+        self._pending_manifests.append(mpath)
+        self.shard_index += 1
+        self._buf_docs.clear()
+        self._buf_tokens = 0
+        now = time.monotonic()
+        due_count = len(self._pending_manifests) >= self.flush_every_shards
+        due_time = self.flush_interval_seconds > 0 and (now - self._last_flush_ts) >= self.flush_interval_seconds
+        if due_count or due_time:
+            self._flush_upload_batch()
+
+    def _flush_upload_batch(self) -> None:
+        if not self._pending_manifests:
+            return
+        batch = list(self._pending_manifests)
+        self._pending_manifests.clear()
+        self._last_flush_ts = time.monotonic()
+        cursor_payload = {
+            "stage": self.stage,
+            "arm": self.arm_name,
+            "next_shard_index": self.shard_index,
+            "total_tokens": self.total_tokens,
+            "total_documents": self.total_documents,
+            "seen_documents": self.stats.seen,
+            "cursors": self.cursor_map,
+            "filter_stats": self.stats.to_dict(),
+        }
+        save_pack_cursor(self.cursor_file, cursor_payload)
+        log_stage(
+            "TRAIN_PACK",
+            f"arm={self.arm_name} batch_ready next_shard={self.shard_index} "
+            f"batch_shards={len(batch)} total_tokens={self.total_tokens}/{self.target_tokens}",
+        )
+        if self.uploader is not None and self.hf_repo:
+            kw = _build_upload_kwargs(
+                manifest_paths=batch,
+                hf_upload_repo=self.hf_repo,
+                hf_path_prefix=self.hf_path_prefix,
+                hf_token=self.hf_token,
+                hf_private=self.hf_private,
+                compress_zstd=self.compress_zstd,
+                zstd_level=self.zstd_level,
+                cursor_path=self.cursor_file,
+                stage=self.stage,
+                next_shard_index=self.shard_index,
+                total_tokens=self.total_tokens,
+                total_documents=self.total_documents,
+                seen_documents=self.stats.seen,
+                cursors=self.cursor_map,
+            )
+            log_stage(
+                "UPLOAD",
+                f"queued batch arm={self.arm_name} shards={len(batch)} repo={self.hf_repo} prefix={self.hf_path_prefix}",
+            )
+            self.uploader.submit(**kw)
+
+    def feed_encoded_docs(self, encoded_docs: Sequence[list[int]]) -> None:
+        for ids in encoded_docs:
+            if self.done:
+                return
+            tok_len = len(ids)
+            if tok_len == 0:
+                continue
+            self._buf_docs.append(ids)
+            self._buf_tokens += tok_len
+            self.total_tokens += tok_len
+            self.total_documents += 1
+            if self._buf_tokens >= self.shard_tokens:
+                self._flush_shard()
+
+    def finalize(self) -> PackedShardSummary:
+        self._flush_shard()
+        self._flush_upload_batch()
+        return PackedShardSummary(
+            stage=self.stage,
+            output_dir=self.output_dir,
+            manifest_paths=tuple(self.manifest_paths),
+            total_tokens=self.total_tokens,
+            total_documents=self.total_documents,
+            has_sidecars=False,
+            next_shard_index=self.shard_index,
+        )
+
+
+def _pack_train_arms_streaming(
+    *,
+    doc_stream: Iterable[str],
+    arms: list[_IncrementalShardArm],
+    chunk_docs: int,
+    log_interval_seconds: float,
+) -> dict[str, PackedShardSummary]:
+    """Stream docs in bounded chunks, encoding only active (not-yet-done) arms."""
+    from tokenizers import Tokenizer
+
+    fast_toks = {
+        arm.arm_name: Tokenizer.from_file(str(arm.tok_dir / "tokenizer.json"))
+        for arm in arms
+    }
+    chunk_sz = max(64, int(chunk_docs))
+    t0 = time.monotonic()
+    last_log = t0
+    chunks_seen = 0
+    docs_seen = 0
+
+    def _process_chunk(chunk: list[str]) -> None:
+        nonlocal chunks_seen, docs_seen, last_log
+        if not chunk:
+            return
+        chunks_seen += 1
+        docs_seen += len(chunk)
+        for arm in arms:
+            if arm.done:
+                continue
+            ft = fast_toks[arm.arm_name]
+            eos = arm.eos_id
+            encs = ft.encode_batch(chunk, add_special_tokens=False)
+            encoded_ids = [list(e.ids) + [eos] for e in encs]
+            arm.feed_encoded_docs(encoded_ids)
+        now = time.monotonic()
+        if (now - last_log) >= log_interval_seconds:
+            el = max(1e-6, now - t0)
+            status = " ".join(
+                f"{a.arm_name}={a.total_tokens}/{a.target_tokens}({100.0 * min(1.0, a.total_tokens / a.target_tokens):.1f}%)"
+                for a in arms
+            )
+            log_stage("TRAIN_PACK", f"PROGRESS chunks={chunks_seen} docs={docs_seen} elapsed_s={el:.1f} {status}")
+            last_log = now
+
+    chunk_buf: list[str] = []
+    for doc in doc_stream:
+        if all(a.done for a in arms):
+            break
+        chunk_buf.append(doc)
+        if len(chunk_buf) >= chunk_sz:
+            _process_chunk(chunk_buf)
+            chunk_buf.clear()
+            if all(a.done for a in arms):
+                break
+    if chunk_buf and not all(a.done for a in arms):
+        _process_chunk(chunk_buf)
+        chunk_buf.clear()
+
+    summaries: dict[str, PackedShardSummary] = {}
+    el = max(1e-6, time.monotonic() - t0)
+    for arm in arms:
+        s = arm.finalize()
+        summaries[arm.arm_name] = s
+        pct = min(100.0, 100.0 * s.total_tokens / max(1, arm.target_tokens))
+        log_stage(
+            "TRAIN_PACK",
+            f"arm={arm.arm_name} shards={len(s.manifest_paths)} tokens={s.total_tokens}/{arm.target_tokens} "
+            f"({pct:.1f}%) docs={s.total_documents} rate={s.total_tokens / el:.0f}_tok/s",
+        )
+    return summaries
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1151,7 +1496,6 @@ def main(argv: list[str] | None = None) -> int:
     prefetch_root = out_dir / "_prefetch"
     prefetch_root.mkdir(parents=True, exist_ok=True)
 
-    # Configure native dual stdout/file structured logging + secret redaction.
     _, log_file_path = setup_nano_logging(
         out_dir,
         stage,
@@ -1240,7 +1584,11 @@ def main(argv: list[str] | None = None) -> int:
         eval_jsonl = dedup_cfg.get("eval_jsonl")
 
         if stage in {"tokenizer_sweep", "ablation", "pretrain"}:
-            with stage_scope("SCRUB", f"val_max_docs={val_cfg['max_docs']} tok_train_docs={tok_cfg['train_docs']}"):
+            load_from = tok_cfg.get("load_from")
+            with stage_scope(
+                "SCRUB",
+                f"val_max_docs={val_cfg['max_docs']} tok_train_docs={0 if load_from else tok_cfg['train_docs']}",
+            ):
                 val_candidates = _sample_and_clean_pretrain_docs(
                     mix_specs=sources_cfg,
                     max_docs=int(val_cfg["max_docs"]),
@@ -1278,22 +1626,24 @@ def main(argv: list[str] | None = None) -> int:
                     else None
                 )
 
-                tok_train_docs = _sample_and_clean_pretrain_docs(
-                    mix_specs=sources_cfg,
-                    max_docs=int(tok_cfg["train_docs"]),
-                    scrubber_cfg=scrubber_cfg,
-                    hf_token=hf_token,
-                    prefetch_root=prefetch_root,
-                    stats=stats,
-                    exact_dedup=exact_dedup,
-                    minhash_dedup=minhash_dedup,
-                    decontam=decontam,
-                    cursor_map=cursor_map,
-                    synthetic_smoke=args.synthetic_smoke,
-                    seed=seed + 19,
-                    batch_size=batch_size,
-                    log_interval_seconds=log_interval,
-                )
+                tok_train_docs: list[str] = []
+                if not load_from:
+                    tok_train_docs = _sample_and_clean_pretrain_docs(
+                        mix_specs=sources_cfg,
+                        max_docs=int(tok_cfg["train_docs"]),
+                        scrubber_cfg=scrubber_cfg,
+                        hf_token=hf_token,
+                        prefetch_root=prefetch_root,
+                        stats=stats,
+                        exact_dedup=exact_dedup,
+                        minhash_dedup=minhash_dedup,
+                        decontam=decontam,
+                        cursor_map=cursor_map,
+                        synthetic_smoke=args.synthetic_smoke,
+                        seed=seed + 19,
+                        batch_size=batch_size,
+                        log_interval_seconds=log_interval,
+                    )
                 log_stage(
                     "SCRUB",
                     f"val_docs={len(val_docs)} val_bytes={val_bytes_acc} tok_train_docs={len(tok_train_docs)} "
@@ -1315,6 +1665,7 @@ def main(argv: list[str] | None = None) -> int:
                         vocab_size=vocab_size,
                         min_frequency=min_freq,
                         stage1_ratios=sweep_ratios,
+                        seed=seed,
                         output_json=sweep_path,
                         output_dir=out_dir / "tokenizers_sweep",
                     )
@@ -1328,34 +1679,48 @@ def main(argv: list[str] | None = None) -> int:
 
                 bpe_tok = None
                 sp_tok = None
-                with stage_scope("TOKENIZER", f"variants={variants} vocab_size={vocab_size} stage1_ratio={stage1_ratio}"):
-                    if want_bpe:
-                        t_bpe = time.monotonic()
-                        bpe_tok = build_qna_bpe_tokenizer(
-                            tok_train_docs,
-                            vocab_size=vocab_size,
-                            min_frequency=min_freq,
-                            output_dir=tok_bpe_dir,
-                        )
-                        log_stage(
-                            "TOKENIZER",
-                            f"variant=bpe vocab={len(bpe_tok)} elapsed_s={time.monotonic() - t_bpe:.2f} out_dir={tok_bpe_dir}",
-                        )
-                    if want_sp:
-                        t_sp = time.monotonic()
-                        sp_tok = build_qna_superbpe_tokenizer(
-                            tok_train_docs,
-                            vocab_size=vocab_size,
-                            stage1_ratio=stage1_ratio,
-                            min_frequency=min_freq,
-                            output_dir=tok_sp_dir,
-                        )
-                        validate_qna_tokenizer(sp_tok)
-                        log_stage(
-                            "TOKENIZER",
-                            f"variant=superbpe vocab={len(sp_tok)} stage1_ratio={stage1_ratio} "
-                            f"elapsed_s={time.monotonic() - t_sp:.2f} out_dir={tok_sp_dir}",
-                        )
+                with stage_scope("TOKENIZER", f"variants={variants} vocab_size={vocab_size} stage1_ratio={stage1_ratio} load_from={load_from}"):
+                    if load_from:
+                        loaded_tok = _load_saved_tokenizer(load_from, expected_vocab_size=vocab_size)
+                        loaded_dir = Path(load_from).expanduser().resolve()
+                        if want_sp:
+                            sp_tok = loaded_tok
+                            tok_sp_dir = loaded_dir
+                        if want_bpe and sp_tok is None:
+                            bpe_tok = loaded_tok
+                            tok_bpe_dir = loaded_dir
+                        elif want_bpe:
+                            bpe_tok = loaded_tok
+                            tok_bpe_dir = loaded_dir
+                    else:
+                        if want_bpe:
+                            t_bpe = time.monotonic()
+                            bpe_tok = build_qna_bpe_tokenizer(
+                                tok_train_docs,
+                                vocab_size=vocab_size,
+                                min_frequency=min_freq,
+                                output_dir=tok_bpe_dir,
+                            )
+                            log_stage(
+                                "TOKENIZER",
+                                f"variant=bpe vocab={len(bpe_tok)} elapsed_s={time.monotonic() - t_bpe:.2f} out_dir={tok_bpe_dir}",
+                            )
+                        if want_sp:
+                            t_sp = time.monotonic()
+                            sp_tok = build_qna_superbpe_tokenizer(
+                                tok_train_docs,
+                                vocab_size=vocab_size,
+                                stage1_ratio=stage1_ratio,
+                                min_frequency=min_freq,
+                                seed=seed,
+                                output_dir=tok_sp_dir,
+                            )
+                            validate_qna_tokenizer(sp_tok)
+                            log_stage(
+                                "TOKENIZER",
+                                f"variant=superbpe vocab={len(sp_tok)} stage1_ratio={stage1_ratio} "
+                                f"elapsed_s={time.monotonic() - t_sp:.2f} out_dir={tok_sp_dir}",
+                            )
 
                 ref_tok = sp_tok if sp_tok is not None else bpe_tok
                 assert ref_tok is not None
@@ -1396,105 +1761,96 @@ def main(argv: list[str] | None = None) -> int:
                             stage="val",
                         )
 
-                train_docs = (
-                    tok_train_docs
-                    if args.synthetic_smoke
-                    else _sample_and_clean_pretrain_docs(
-                        mix_specs=sources_cfg,
-                        max_docs=max(32, int(run_cfg.get("max_docs") or (target_tokens // 100))),
-                        scrubber_cfg=scrubber_cfg,
-                        hf_token=hf_token,
-                        prefetch_root=prefetch_root,
-                        stats=stats,
-                        exact_dedup=exact_dedup,
-                        minhash_dedup=minhash_dedup,
-                        decontam=decontam,
-                        cursor_map=cursor_map,
-                        synthetic_smoke=False,
-                        seed=seed + 31,
-                        batch_size=batch_size,
-                        log_interval_seconds=log_interval,
-                    )
-                )
-
                 uploader: AsyncShardBatchUploader | None = None
                 if upload_enabled:
                     uploader = AsyncShardBatchUploader(maxsize=1)
 
-                def _pack_train_arm(arm_name: str, tok_dir: Path, v_size: int) -> PackedShardSummary:
-                    arm_out = out_dir / arm_name / "train"
-                    t_enc = time.monotonic()
-                    log_stage(
-                        "TRAIN_PACK",
-                        f"arm={arm_name} encoding docs={len(train_docs)} workers={workers} batch_size={batch_size}",
-                    )
-                    encoded = _encode_docs_batched(
-                        train_docs, tokenizer_dir=tok_dir, eos_id=eos_id, workers=workers, batch_size=batch_size
-                    )
-                    enc_elapsed = max(1e-6, time.monotonic() - t_enc)
-                    enc_tokens = sum(len(x) for x in encoded)
-                    log_stage(
-                        "TRAIN_PACK",
-                        f"arm={arm_name} encoded tokens={enc_tokens} elapsed_s={enc_elapsed:.2f} rate={enc_tokens / enc_elapsed:.0f}_tok/s",
-                    )
-
-                    def _on_batch(manifests: list[Path], next_idx: int, b_tok: int, b_docs: int) -> None:
-                        cursor_payload = {
-                            "stage": stage,
-                            "arm": arm_name,
-                            "next_shard_index": next_idx,
-                            "cursors": cursor_map,
-                            "filter_stats": stats.to_dict(),
-                        }
-                        save_pack_cursor(cursor_file, cursor_payload)
-                        log_stage(
-                            "TRAIN_PACK",
-                            f"arm={arm_name} batch_committed next_shard={next_idx} batch_tokens={b_tok} batch_docs={b_docs}",
+                arms: list[_IncrementalShardArm] = []
+                if bpe_tok is not None and stage == "ablation":
+                    arms.append(
+                        _IncrementalShardArm(
+                            arm_name="shards_bpe",
+                            tok_dir=tok_bpe_dir,
+                            vocab_size=len(bpe_tok),
+                            eos_id=eos_id,
+                            output_dir=out_dir / "shards_bpe" / "train",
+                            token_dtype=str(pack_cfg["dtype"]),
+                            shard_tokens=int(pack_cfg["shard_tokens"]),
+                            target_tokens=target_tokens,
+                            stage=stage,
+                            workers=workers,
+                            batch_size=batch_size,
+                            compress_zstd=bool(pack_cfg["compress_zstd"]),
+                            zstd_level=int(pack_cfg.get("zstd_level", 3)),
+                            flush_every_shards=int(pack_cfg["flush_every_shards"]),
+                            flush_interval_seconds=float(pack_cfg["flush_interval_seconds"]),
+                            cursor_file=cursor_file,
+                            cursor_map=cursor_map,
+                            stats=stats,
+                            hf_repo=hf_repo,
+                            hf_path_prefix=f"{path_prefix}/shards_bpe/train",
+                            hf_token=hf_token,
+                            hf_private=private,
+                            uploader=uploader,
                         )
-                        if uploader is not None and hf_repo:
-                            log_stage(
-                                "UPLOAD",
-                                f"queued batch arm={arm_name} shards={len(manifests)} repo={hf_repo} prefix={path_prefix}/{arm_name}/train",
-                            )
-                            uploader.submit(
-                                manifest_paths=manifests,
-                                repo_id=hf_repo,
-                                path_prefix=f"{path_prefix}/{arm_name}/train",
-                                token=hf_token,
-                                compress=bool(pack_cfg["compress_zstd"]),
-                                zstd_level=int(pack_cfg.get("zstd_level", 3)),
-                                stage=stage,
-                                next_shard_index=next_idx,
-                                cursor_payload=cursor_payload,
-                            )
-
-                    summary = pack_token_documents_to_shards(
-                        encoded,
-                        arm_out,
-                        vocab_size=v_size,
-                        token_dtype=str(pack_cfg["dtype"]),
-                        shard_prefix="train",
-                        shard_tokens=int(pack_cfg["shard_tokens"]),
-                        max_total_tokens=target_tokens,
-                        stage=stage,
-                        flush_every_shards=int(pack_cfg["flush_every_shards"]) if uploader else None,
-                        flush_interval_seconds=float(pack_cfg["flush_interval_seconds"]) if uploader else None,
-                        on_shard_batch=_on_batch,
                     )
-                    pct = min(100.0, 100.0 * summary.total_tokens / max(1, target_tokens))
-                    log_stage(
-                        "TRAIN_PACK",
-                        f"arm={arm_name} shards={len(summary.manifest_paths)} tokens={summary.total_tokens}/{target_tokens} ({pct:.1f}%) docs={summary.total_documents}",
+                if sp_tok is not None:
+                    arms.append(
+                        _IncrementalShardArm(
+                            arm_name="shards_superbpe",
+                            tok_dir=tok_sp_dir,
+                            vocab_size=len(sp_tok),
+                            eos_id=eos_id,
+                            output_dir=out_dir / "shards_superbpe" / "train",
+                            token_dtype=str(pack_cfg["dtype"]),
+                            shard_tokens=int(pack_cfg["shard_tokens"]),
+                            target_tokens=target_tokens,
+                            stage=stage,
+                            workers=workers,
+                            batch_size=batch_size,
+                            compress_zstd=bool(pack_cfg["compress_zstd"]),
+                            zstd_level=int(pack_cfg.get("zstd_level", 3)),
+                            flush_every_shards=int(pack_cfg["flush_every_shards"]),
+                            flush_interval_seconds=float(pack_cfg["flush_interval_seconds"]),
+                            cursor_file=cursor_file,
+                            cursor_map=cursor_map,
+                            stats=stats,
+                            hf_repo=hf_repo,
+                            hf_path_prefix=f"{path_prefix}/shards_superbpe/train",
+                            hf_token=hf_token,
+                            hf_private=private,
+                            uploader=uploader,
+                        )
                     )
-                    return summary
 
-                with stage_scope("TRAIN_PACK", f"target_tokens={target_tokens} shard_tokens={pack_cfg['shard_tokens']} dtype={pack_cfg['dtype']}"):
-                    if bpe_tok is not None and stage == "ablation":
-                        bpe_sum = _pack_train_arm("shards_bpe", tok_bpe_dir, len(bpe_tok))
-                        total_tokens_packed += bpe_sum.total_tokens
-                    if sp_tok is not None:
-                        sp_sum = _pack_train_arm("shards_superbpe", tok_sp_dir, len(sp_tok))
-                        total_tokens_packed += sp_sum.total_tokens
+                with stage_scope("TRAIN_PACK", f"target_tokens={target_tokens} shard_tokens={pack_cfg['shard_tokens']} dtype={pack_cfg['dtype']} arms={[a.arm_name for a in arms]}"):
+                    chunk_docs = max(128, min(4096, batch_size * 4))
+                    doc_stream: Iterable[str] = (
+                        tok_train_docs
+                        if (args.synthetic_smoke and tok_train_docs)
+                        else _iter_interleaved_clean_docs(
+                            mix_specs=sources_cfg,
+                            scrubber_cfg=scrubber_cfg,
+                            hf_token=hf_token,
+                            prefetch_root=prefetch_root,
+                            stats=stats,
+                            exact_dedup=exact_dedup,
+                            minhash_dedup=minhash_dedup,
+                            decontam=decontam,
+                            cursor_map=cursor_map,
+                            synthetic_smoke=args.synthetic_smoke,
+                            seed=seed + 31,
+                            batch_size=batch_size,
+                            max_synthetic_docs=2000 if args.synthetic_smoke else None,
+                        )
+                    )
+                    summaries = _pack_train_arms_streaming(
+                        doc_stream=doc_stream,
+                        arms=arms,
+                        chunk_docs=chunk_docs,
+                        log_interval_seconds=log_interval,
+                    )
+                    total_tokens_packed = sum(s.total_tokens for s in summaries.values())
 
                 if uploader is not None:
                     uploader.close()

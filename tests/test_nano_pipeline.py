@@ -418,4 +418,200 @@ def test_superbpe_batched_pua_and_xws_counter() -> None:
     assert len(tok) <= 1024
 
 
+def test_all_qna_signatures_match_real_functions(tmp_path: Path) -> None:
+    import inspect
+    from qna_parquet_stream import QnaParquetDomainReader, SingleFilePrefetcher, discover_source_parquet_files
+    from qna_shard_writer import load_hf_resume_state, upload_and_prune_shard_batch
+
+    # 1. discover_source_parquet_files
+    inspect.signature(discover_source_parquet_files).bind(
+        "HuggingFaceFW/fineweb_edu_100BT-shuffled",
+        config_name=None,
+        data_dir="data",
+        split="train",
+        token=None,
+    )
+
+    # 2. QnaParquetDomainReader
+    pf = SingleFilePrefetcher(tmp_path, None)
+    inspect.signature(QnaParquetDomainReader).bind(
+        source_key="fineweb_edu",
+        repo_id="HuggingFaceFW/fineweb_edu_100BT-shuffled",
+        files=[],
+        text_columns=["text"],
+        format_messages=False,
+        cursor={},
+        batch_size=512,
+        prefetcher=pf,
+    )
+
+    # 3. load_hf_resume_state
+    inspect.signature(load_hf_resume_state).bind(
+        "Dhiraj45/nano-ablation-5m-smoke",
+        path_prefix="nano_5m_smoke",
+        stage="ablation",
+        hf_token=None,
+    )
+
+    # 4. upload_and_prune_shard_batch via exact kwargs built by _build_upload_kwargs
+    kw = nano_prepare_data._build_upload_kwargs(
+        manifest_paths=[tmp_path / "train_00000.manifest.json"],
+        hf_upload_repo="Dhiraj45/nano-ablation-5m-smoke",
+        hf_path_prefix="nano_5m_smoke/shards_bpe/train",
+        hf_token=None,
+        hf_private=True,
+        compress_zstd=True,
+        zstd_level=3,
+        cursor_path=tmp_path / "ablation_cursor.json",
+        stage="ablation",
+        next_shard_index=1,
+        total_tokens=1000,
+        total_documents=5,
+        seen_documents=6,
+        cursors={"fineweb_edu": {"file_idx": 0, "row_group": 0, "row_offset": 6}},
+    )
+    bound = inspect.signature(upload_and_prune_shard_batch).bind(**kw)
+    assert bound.arguments["compress"] == "zstd"
+    assert bound.arguments["hf_upload_repo"] == "Dhiraj45/nano-ablation-5m-smoke"
+
+
+def test_bounded_streaming_chunk_pack_stops_at_target(tmp_path: Path) -> None:
+    tok_docs = nano_prepare_data._generate_synthetic_docs(60, seed=5, prefix="streamtok")
+    bpe_dir = tmp_path / "bpe"
+    sp_dir = tmp_path / "sp"
+    from qna_superbpe import build_qna_bpe_tokenizer
+
+    bpe = build_qna_bpe_tokenizer(tok_docs, vocab_size=1024, min_frequency=2, output_dir=bpe_dir)
+    sp = build_qna_superbpe_tokenizer(tok_docs, vocab_size=1024, stage1_ratio=0.80, min_frequency=2, output_dir=sp_dir)
+
+    consumed = 0
+
+    def _huge_stream():
+        nonlocal consumed
+        for d in nano_prepare_data._generate_synthetic_docs(5000, seed=99, prefix="huge"):
+            consumed += 1
+            yield d
+
+    stats = FilterStats()
+    cursor_map: dict[str, dict[str, object]] = {}
+    target_tokens = 2500
+    arms = [
+        nano_prepare_data._IncrementalShardArm(
+            arm_name="shards_bpe",
+            tok_dir=bpe_dir,
+            vocab_size=len(bpe),
+            eos_id=int(bpe.eos_token_id),
+            output_dir=tmp_path / "out_bpe",
+            token_dtype="uint16",
+            shard_tokens=50000,
+            target_tokens=target_tokens,
+            stage="ablation",
+            workers=1,
+            batch_size=64,
+            compress_zstd=False,
+            zstd_level=3,
+            flush_every_shards=8,
+            flush_interval_seconds=300.0,
+            cursor_file=tmp_path / "cursor.json",
+            cursor_map=cursor_map,
+            stats=stats,
+            hf_repo=None,
+            hf_path_prefix="p",
+            hf_token=None,
+            hf_private=True,
+            uploader=None,
+        ),
+        nano_prepare_data._IncrementalShardArm(
+            arm_name="shards_superbpe",
+            tok_dir=sp_dir,
+            vocab_size=len(sp),
+            eos_id=int(sp.eos_token_id),
+            output_dir=tmp_path / "out_sp",
+            token_dtype="uint16",
+            shard_tokens=50000,
+            target_tokens=target_tokens,
+            stage="ablation",
+            workers=1,
+            batch_size=64,
+            compress_zstd=False,
+            zstd_level=3,
+            flush_every_shards=8,
+            flush_interval_seconds=300.0,
+            cursor_file=tmp_path / "cursor.json",
+            cursor_map=cursor_map,
+            stats=stats,
+            hf_repo=None,
+            hf_path_prefix="p",
+            hf_token=None,
+            hf_private=True,
+            uploader=None,
+        ),
+    ]
+    summaries = nano_prepare_data._pack_train_arms_streaming(
+        doc_stream=_huge_stream(),
+        arms=arms,
+        chunk_docs=64,
+        log_interval_seconds=60.0,
+    )
+    # Must stop early (well under 5000 docs) and close to target_tokens (never 10x overshoot).
+    assert consumed < 200
+    for s in summaries.values():
+        assert s.total_tokens >= target_tokens
+        assert s.total_tokens < target_tokens * 1.5
+
+
+def test_stage2_deterministic_shuffle_includes_minority_source() -> None:
+    import random
+    # Majority docs have only "alpha beta", minority docs at the END have "zxqminority".
+    majority = ["alpha beta gamma delta epsilon zeta theta lambda. " * 4 for _ in range(150)]
+    minority = ["zxqminority qwerty plokmijn uhbygvtfc. " * 4 for _ in range(50)]
+    corpus = majority + minority
+    shuffled = list(corpus)
+    random.Random(42).shuffle(shuffled)
+    # Under a prefix slice of 40 docs, unshuffled has 0 minority docs, shuffled has several.
+    assert sum("zxqminority" in d for d in corpus[:40]) == 0
+    assert sum("zxqminority" in d for d in shuffled[:40]) >= 3
+    # Verify build_qna_superbpe_tokenizer accepts seed and trains deterministically.
+    t1 = build_qna_superbpe_tokenizer(corpus, vocab_size=1024, stage1_ratio=0.80, min_frequency=2, stage2_max_tokens=1500, seed=42)
+    t2 = build_qna_superbpe_tokenizer(corpus, vocab_size=1024, stage1_ratio=0.80, min_frequency=2, stage2_max_tokens=1500, seed=42)
+    assert t1.get_vocab() == t2.get_vocab()
+
+
+def test_tokenizer_load_from_reuses_locked_tokenizer(tmp_path: Path) -> None:
+    saved_tok_dir = tmp_path / "locked_tok"
+    docs = nano_prepare_data._generate_synthetic_docs(120, seed=21, prefix="lock")
+    build_qna_superbpe_tokenizer(docs, vocab_size=1024, stage1_ratio=0.80, min_frequency=2, output_dir=saved_tok_dir)
+
+    out_dir = tmp_path / "reuse_out"
+    rc = nano_prepare_data.main(
+        [
+            "--config",
+            "configs/ablation_5m_smoke.yaml",
+            "--set",
+            f"run.output_dir={out_dir}",
+            "--set",
+            "tokenizer.vocab_size=1024",
+            "--set",
+            f"tokenizer.load_from={saved_tok_dir}",
+            "--set",
+            "validation.max_docs=16",
+            "--set",
+            "validation.target_bytes=100000",
+            "--set",
+            "run.target_tokens=5000",
+            "--set",
+            "packing.shard_tokens=50000",
+            "--set",
+            "run.workers=1",
+            "--synthetic-smoke",
+        ]
+    )
+    assert rc == 0
+    val_meta = json.loads((out_dir / "val_meta.json").read_text(encoding="utf-8"))
+    assert val_meta["val_bytes_match"] is True
+    log_text = sorted((out_dir / "logs").glob("ablation_*.log"))[0].read_text(encoding="utf-8")
+    assert "LOADED path=" in log_text
+
+
+
 

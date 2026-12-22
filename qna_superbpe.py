@@ -11,6 +11,7 @@ from collections.abc import Iterable, Sequence
 import json
 import logging
 from pathlib import Path
+import random
 import time
 from typing import Any
 import unicodedata
@@ -200,6 +201,7 @@ def build_qna_superbpe_tokenizer(
     min_frequency: int = 2,
     stage2_max_tokens: int | None = 8_000_000,
     encode_batch_size: int = 512,
+    seed: int = 42,
     output_dir: str | Path | None = None,
 ) -> Any:
     """Train a two-stage SuperBPE tokenizer with reserved tool special tokens.
@@ -293,12 +295,17 @@ def build_qna_superbpe_tokenizer(
 
     t_pua = time.monotonic()
     last_log_t = t_pua
+    # Deterministically shuffle a copy before Stage1->PUA truncation so minority
+    # sources (dclm, cosmopedia_v2) contribute proportionally under stage2_max_tokens.
+    pua_corpus = list(corpus)
+    random.Random(int(seed)).shuffle(pua_corpus)
     _log_stage(
         "TOKENIZER",
-        f"Stage1->PUA encode START docs={len(corpus)} batch_size={batch_sz} stage2_max_tokens={tok_cap}",
+        f"Stage1->PUA encode START docs={len(pua_corpus)} batch_size={batch_sz} "
+        f"stage2_max_tokens={tok_cap} seed={seed}",
     )
-    for start in range(0, len(corpus), batch_sz):
-        chunk = corpus[start : start + batch_sz]
+    for start in range(0, len(pua_corpus), batch_sz):
+        chunk = pua_corpus[start : start + batch_sz]
         encs = s1_backend.encode_batch(chunk, add_special_tokens=False)
         for enc in encs:
             ids = enc.ids
@@ -426,6 +433,7 @@ def run_tokenizer_sweep(
     vocab_size: int = 16384,
     min_frequency: int = 2,
     stage1_ratios: Sequence[float] = (0.80, 0.90),
+    seed: int = 42,
     output_json: str | Path | None = None,
     output_dir: str | Path | None = None,
 ) -> dict[str, Any]:
@@ -463,6 +471,7 @@ def run_tokenizer_sweep(
                 vocab_size=vocab_size,
                 stage1_ratio=ratio,
                 min_frequency=min_frequency,
+                seed=seed,
                 output_dir=tok_out,
             )
         elapsed = time.perf_counter() - t0

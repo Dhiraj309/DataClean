@@ -85,6 +85,7 @@ _ALLOWED_SECTION_KEYS: dict[str, frozenset[str]] = {
             "stage1_ratio",
             "train_docs",
             "min_frequency",
+            "load_from",
         }
     ),
     "validation": frozenset({"max_docs", "target_bytes"}),
@@ -388,6 +389,9 @@ def _validate_config(cfg: dict[str, Any]) -> dict[str, Any]:
         )
     _require_int(tok["train_docs"], "tokenizer.train_docs", min_val=1)
     _require_int(tok["min_frequency"], "tokenizer.min_frequency", min_val=1)
+    if "load_from" in tok and tok["load_from"] is not None:
+        if not isinstance(tok["load_from"], str) or not tok["load_from"].strip():
+            raise ValueError("tokenizer.load_from must be a non-empty path string or null.")
 
     # validation
     val = cfg["validation"]
