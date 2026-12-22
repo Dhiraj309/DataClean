@@ -1,0 +1,223 @@
+"""Tests for the consolidated nano SuperBPE data pipeline."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import unicodedata
+
+import pytest
+
+import nano_prepare_data
+from nano_scrubber import (
+    BoundedMinHashDeduplicator,
+    Decontaminator,
+    ExactTextDeduplicator,
+    FilterStats,
+    clean_nano_document,
+    normalize_unicode_nfc,
+    redact_pii,
+    strip_html_artifacts,
+)
+from qna_superbpe import (
+    QNA_SPECIAL_TOKENS,
+    REQUIRED_TOOL_TOKENS,
+    build_qna_superbpe_tokenizer,
+    count_cross_whitespace_merges,
+    run_tokenizer_sweep,
+    validate_qna_tokenizer,
+)
+
+
+def _prose(body: str) -> str:
+    pad = (
+        " The researchers documented every observation carefully in plain English prose "
+        "so readers across disciplines could verify the findings without ambiguity."
+    )
+    return body + pad
+
+
+def test_clean_nano_document_nfc_html_pii_and_non_code_prose() -> None:
+    stats = FilterStats()
+    # NFD decomposed 'e' + combining acute accent should normalize to NFC '\u00e9'.
+    nfd_cafe = "cafe\u0301"
+    raw = (
+        f"<html><script>alert('bad')</script><p>Welcome to {nfd_cafe} research.</p>"
+        "Contact alice@example.com or call 415-555-0199 with token sk-1234567890abcdef1234."
+        " Also see https://user:secret@example.org/data."
+        " Unclosed prose like def broken(x: is still valid English text here."
+        + _prose("")
+    )
+    cleaned = clean_nano_document(raw, stats=stats)
+    assert cleaned is not None
+    assert unicodedata.is_normalized("NFC", cleaned)
+    assert "caf\u00e9" in cleaned
+    assert "<script>" not in cleaned
+    assert "alert(" not in cleaned
+    assert "alice@example.com" not in cleaned
+    assert "<EMAIL>" in cleaned
+    assert "415-555-0199" not in cleaned
+    assert "<PHONE>" in cleaned
+    assert "sk-1234567890abcdef1234" not in cleaned
+    assert "<TOKEN>" in cleaned
+    assert "user:secret@" not in cleaned
+    assert "<REDACTED>@" in cleaned
+    # General prose with code-like fragments must NOT be rejected by Python syntax checks.
+    assert "def broken(x:" in cleaned
+    assert stats.html_stripped == 1
+    assert stats.pii_redacted == 1
+    assert stats.kept == 1
+
+
+def test_clean_nano_document_boilerplate_and_repetition_drops() -> None:
+    stats = FilterStats()
+    rep_lines = "\n".join(["This exact line repeats over and over again for testing."] * 6)
+    assert clean_nano_document(rep_lines, stats=stats) is None
+    assert stats.dropped_dup_lines == 1
+
+    rep_5gram = " ".join(["the quick brown fox jumps over"] * 20)
+    assert clean_nano_document(rep_5gram, stats=stats) is None
+    assert stats.dropped_rep_5gram == 1
+
+    bp_only = "Accept all cookies\nPrivacy Policy\nAll rights reserved"
+    assert clean_nano_document(bp_only, stats=stats) is None
+    assert stats.dropped_boilerplate_empty >= 1 or stats.dropped_too_short >= 1
+
+
+def test_normalize_nfc_preserves_width_and_strips_controls() -> None:
+    # Full-width 'Ａ' must NOT be folded to ASCII 'A' (NFC, not NFKC).
+    text = "Fullwidth \uff21 and null\x00char\u200bhere\nnext\tline."
+    out = normalize_unicode_nfc(text)
+    assert "\uff21" in out
+    assert "\x00" not in out
+    assert "\u200b" not in out
+    assert "\n" in out and "\t" in out
+
+
+def test_cross_dataset_exact_and_minhash_dedup() -> None:
+    exact = ExactTextDeduplicator(algo="sha1")
+    d1 = "FineWeb Edu   sample document about astronomy and stars."
+    d2 = "  fineweb edu sample document about astronomy and stars. "
+    d3 = "DCLM completely distinct document about oceanography and currents."
+    assert exact.is_duplicate(d1) is False
+    assert exact.is_duplicate(d2) is True
+    assert exact.is_duplicate(d3) is False
+    assert exact.duplicates == 1
+
+    mh = BoundedMinHashDeduplicator(ngram_size=3, num_hashes=32, num_bands=8, threshold=0.70, max_docs=10)
+    base = " ".join(f"word{i}" for i in range(40))
+    near_dup = " ".join(f"word{i}" for i in range(38)) + " different tail"
+    distinct = " ".join(f"alpha{i}" for i in range(40))
+    assert mh.is_duplicate(base) is False
+    assert mh.is_duplicate(near_dup) is True
+    assert mh.is_duplicate(distinct) is False
+
+
+def test_decontaminator_sha1_and_13gram(tmp_path: Path) -> None:
+    eval_file = tmp_path / "eval.jsonl"
+    eval_prompt = (
+        "which planet in the solar system has the largest visible ring system around it"
+    )
+    eval_file.write_text(
+        json.dumps({"question": eval_prompt}) + "\n",
+        encoding="utf-8",
+    )
+    decontam = Decontaminator(
+        eval_texts=["Exact held out validation document text for checking."],
+        eval_jsonl=str(eval_file),
+        ngram_size=13,
+    )
+    assert decontam.is_contaminated("exact held out   validation document text for checking.") == "sha1"
+    assert decontam.is_contaminated(f"Some prefix text {eval_prompt} and suffix text.") == "13gram"
+    assert decontam.is_contaminated("A totally clean unrelated scientific paragraph about botany.") is None
+
+
+def test_superbpe_two_stage_special_tokens_and_sweep(tmp_path: Path) -> None:
+    train_docs = nano_prepare_data._generate_synthetic_docs(160, seed=11, prefix="toktrain")
+    eval_docs = nano_prepare_data._generate_synthetic_docs(20, seed=29, prefix="tokeval")
+
+    tok = build_qna_superbpe_tokenizer(
+        train_docs,
+        vocab_size=1024,
+        stage1_ratio=0.80,
+        min_frequency=2,
+        output_dir=tmp_path / "superbpe_tok",
+    )
+    assert len(tok) <= 1024
+    token_ids = validate_qna_tokenizer(tok)
+    for st in REQUIRED_TOOL_TOKENS:
+        assert st in token_ids
+    for st in QNA_SPECIAL_TOKENS:
+        assert tok.encode(st, add_special_tokens=False) == [int(tok.get_vocab()[st])]
+    assert (tmp_path / "superbpe_tok" / "tokenizer.json").exists()
+    assert (tmp_path / "superbpe_tok" / "tokenizer_config.json").exists()
+    assert (tmp_path / "superbpe_tok" / "special_tokens_map.json").exists()
+    assert count_cross_whitespace_merges(tok) >= 1
+
+    sweep_json = tmp_path / "tokenizer_sweep.json"
+    payload = run_tokenizer_sweep(
+        train_docs,
+        eval_docs,
+        vocab_size=1024,
+        min_frequency=2,
+        output_json=sweep_json,
+    )
+    assert sweep_json.exists()
+    for name in ("bpe", "superbpe_0.80", "superbpe_0.90"):
+        entry = payload["variants"][name]
+        assert entry["vocab_actual"] <= 1024
+        assert entry["heldout_bytes_per_token"] > 0
+        assert entry["special_tokens_ok"] is True
+        assert entry["roundtrip_nfc_ok"] is True
+
+
+def test_nano_prepare_data_synthetic_smoke_val_parity(tmp_path: Path) -> None:
+    out_dir = tmp_path / "nano_smoke"
+    rc = nano_prepare_data.main(
+        [
+            "--stage",
+            "all",
+            "--output-dir",
+            str(out_dir),
+            "--synthetic-smoke",
+            "--vocab-size",
+            "512",
+            "--tokenizer-train-docs",
+            "120",
+            "--val-max-docs",
+            "16",
+            "--val-target-bytes",
+            "100000",
+            "--target-tokens",
+            "20000",
+            "--shard-tokens",
+            "50000",
+            "--workers",
+            "1",
+        ]
+    )
+    assert rc == 0
+
+    val_meta_path = out_dir / "val_meta.json"
+    assert val_meta_path.exists()
+    val_meta = json.loads(val_meta_path.read_text(encoding="utf-8"))
+    assert val_meta["val_bytes_match"] is True
+    assert val_meta["bpe_val_bytes"] == val_meta["superbpe_val_bytes"] == val_meta["val_utf8_bytes"]
+    assert val_meta["val_doc_count"] == 16
+
+    for arm in ("shards_bpe", "shards_superbpe"):
+        for split in ("val", "train"):
+            manifests = sorted((out_dir / arm / split).glob("*.manifest.json"))
+            assert manifests, f"Missing manifests in {arm}/{split}"
+            m = json.loads(manifests[0].read_text(encoding="utf-8"))
+            assert m["compatibility_profile"] == "explicit_v1"
+            assert m["token_dtype"] == "uint16"
+            assert (out_dir / arm / split / m["data_path"]).exists()
+
+    assert (out_dir / "tokenizer_sweep.json").exists()
+    assert (out_dir / "filter_stats.json").exists()
+    assert (out_dir / "midtrain" / "midtrain_manifest.json").exists()
+    assert (out_dir / "anneal" / "anneal_manifest.json").exists()
+    assert (out_dir / "sft" / "sft.jsonl").exists()
+    assert (out_dir / "pref" / "pref.jsonl").exists()
+    assert (out_dir / "rl" / "rl_prompts.jsonl").exists()
