@@ -1,0 +1,74 @@
+run:
+  stage: ablation
+  seed: 42
+  output_dir: /tmp/nano_data
+  target_tokens: 5000000
+
+sources:
+  - name: fineweb_edu
+    repo_id: HuggingFaceFW/fineweb_edu_100BT-shuffled
+    config: null
+    split: train
+    text_column: text
+    weight: 0.57
+    license: odc-by
+    path_prefix: data
+  - name: dclm
+    repo_id: HuggingFaceFW/dclm_100BT-shuffled
+    config: null
+    split: train
+    text_column: text
+    weight: 0.38
+    license: odc-by
+    path_prefix: data
+  - name: cosmopedia_v2
+    repo_id: HuggingFaceTB/smollm-corpus
+    config: cosmopedia-v2
+    split: train
+    text_column: text
+    weight: 0.05
+    license: apache-2.0
+    path_prefix: cosmopedia-v2
+
+scrubber:
+  unicode_norm: NFC
+  repair_mojibake: conditional_ftfy
+  strip_html: true
+  redact_pii: true
+  strip_boilerplate: true
+  english_filter: true
+  code_filter: false
+  min_chars: 120
+  max_chars: 100000
+  max_dup_line_ratio: 0.30
+  max_rep_5gram_ratio: 0.20
+
+dedup:
+  exact_hash: true
+  minhash: false
+  decontam_13gram: true
+  eval_jsonl: null
+
+tokenizer:
+  variants: [bpe, superbpe]
+  vocab_size: 16384
+  stage1_ratio: 0.90
+  train_docs: 20000
+  min_frequency: 2
+
+validation:
+  max_docs: 256
+  target_bytes: 512000
+
+packing:
+  dtype: uint16
+  shard_tokens: 5000000
+  compress_zstd: true
+  flush_every_shards: 8
+  flush_interval_seconds: 300
+
+upload:
+  hf_repo: Dhiraj45/nano-ablation-5m-smoke
+  path_prefix: nano_5m_smoke
+  private: true
+  token_env: HF_TOKEN

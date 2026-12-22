@@ -171,32 +171,107 @@ def test_superbpe_two_stage_special_tokens_and_sweep(tmp_path: Path) -> None:
         assert entry["roundtrip_nfc_ok"] is True
 
 
-def test_nano_prepare_data_synthetic_smoke_val_parity(tmp_path: Path) -> None:
+def test_all_preset_yamls_load_strictly() -> None:
+    from nano_config import load_nano_config
+
+    for rel in (
+        "configs/ablation_5m_smoke.yaml",
+        "configs/ablation_1b.yaml",
+        "configs/pretrain_20b.yaml",
+        "configs/posttrain_general_search.yaml",
+    ):
+        cfg = load_nano_config(rel)
+        assert cfg["upload"]["token_env"] == "HF_TOKEN"
+        assert cfg["tokenizer"]["vocab_size"] % 128 == 0
+
+
+def test_nano_config_validation_and_overrides(tmp_path: Path) -> None:
+    from nano_config import load_nano_config, save_resolved_config
+
+    # Typo / unknown key must fail fast.
+    bad_typo = tmp_path / "bad_typo.yaml"
+    raw = Path("configs/ablation_5m_smoke.yaml").read_text(encoding="utf-8")
+    bad_typo.write_text(raw + "\ncosmopdia_ratio: 0.05\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Unknown top-level"):
+        load_nano_config(bad_typo)
+
+    # Missing section must fail fast.
+    bad_missing = tmp_path / "bad_missing.yaml"
+    import yaml
+
+    parsed = yaml.safe_load(raw)
+    del parsed["dedup"]
+    bad_missing.write_text(yaml.safe_dump(parsed), encoding="utf-8")
+    with pytest.raises(ValueError, match="Missing required top-level"):
+        load_nano_config(bad_missing)
+
+    # Bad vocab_size & invalid stage1_ratio must fail fast.
+    with pytest.raises(ValueError, match="multiple of 128"):
+        load_nano_config("configs/ablation_5m_smoke.yaml", overrides=["tokenizer.vocab_size=1000"])
+    with pytest.raises(ValueError, match="strictly between 0.0 and 1.0"):
+        load_nano_config("configs/ablation_5m_smoke.yaml", overrides=["tokenizer.stage1_ratio=1.0"])
+
+    # Secret key in YAML must fail fast.
+    bad_secret = tmp_path / "bad_secret.yaml"
+    parsed_s = yaml.safe_load(raw)
+    parsed_s["upload"]["hf_token"] = "hf_supersecret"
+    bad_secret.write_text(yaml.safe_dump(parsed_s), encoding="utf-8")
+    with pytest.raises(ValueError, match="Secret key"):
+        load_nano_config(bad_secret)
+
+    # --set overrides for scalars, inline lists, and sources[2].weight=0.0 auto-renormalize.
+    over = load_nano_config(
+        "configs/ablation_5m_smoke.yaml",
+        overrides=[
+            "run.stage=tokenizer_sweep",
+            "tokenizer.variants=[bpe,superbpe_0.80,superbpe_0.90]",
+            "sources[2].weight=0.0",
+        ],
+    )
+    assert over["run"]["stage"] == "tokenizer_sweep"
+    assert over["tokenizer"]["variants"] == ["bpe", "superbpe_0.80", "superbpe_0.90"]
+    assert over["sources"][2]["weight"] == 0.0
+    assert abs(sum(s["weight"] for s in over["sources"]) - 1.0) < 1e-4
+
+    resolved_path = save_resolved_config(over, tmp_path / "resolved")
+    assert resolved_path.exists()
+    assert "hf_supersecret" not in resolved_path.read_text(encoding="utf-8")
+
+
+def test_nano_prepare_data_synthetic_smoke_val_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret_sentinel = "hf_TEST_SECRET_VALUE_MUST_NOT_LEAK"
+    monkeypatch.setenv("HF_TOKEN", secret_sentinel)
     out_dir = tmp_path / "nano_smoke"
     rc = nano_prepare_data.main(
         [
-            "--stage",
-            "all",
-            "--output-dir",
-            str(out_dir),
+            "--config",
+            "configs/ablation_5m_smoke.yaml",
+            "--set",
+            f"run.output_dir={out_dir}",
+            "--set",
+            "tokenizer.vocab_size=1024",
+            "--set",
+            "tokenizer.train_docs=120",
+            "--set",
+            "validation.max_docs=16",
+            "--set",
+            "validation.target_bytes=100000",
+            "--set",
+            "run.target_tokens=20000",
+            "--set",
+            "packing.shard_tokens=50000",
+            "--set",
+            "run.workers=1",
             "--synthetic-smoke",
-            "--vocab-size",
-            "512",
-            "--tokenizer-train-docs",
-            "120",
-            "--val-max-docs",
-            "16",
-            "--val-target-bytes",
-            "100000",
-            "--target-tokens",
-            "20000",
-            "--shard-tokens",
-            "50000",
-            "--workers",
-            "1",
         ]
     )
     assert rc == 0
+
+    resolved_path = out_dir / "run_config.resolved.yaml"
+    assert resolved_path.exists()
+    assert secret_sentinel not in resolved_path.read_text(encoding="utf-8")
 
     val_meta_path = out_dir / "val_meta.json"
     assert val_meta_path.exists()
@@ -214,10 +289,8 @@ def test_nano_prepare_data_synthetic_smoke_val_parity(tmp_path: Path) -> None:
             assert m["token_dtype"] == "uint16"
             assert (out_dir / arm / split / m["data_path"]).exists()
 
-    assert (out_dir / "tokenizer_sweep.json").exists()
     assert (out_dir / "filter_stats.json").exists()
-    assert (out_dir / "midtrain" / "midtrain_manifest.json").exists()
-    assert (out_dir / "anneal" / "anneal_manifest.json").exists()
-    assert (out_dir / "sft" / "sft.jsonl").exists()
-    assert (out_dir / "pref" / "pref.jsonl").exists()
-    assert (out_dir / "rl" / "rl_prompts.jsonl").exists()
+    # stage=ablation must NEVER trigger midtrain/anneal/sft/pref/rl.
+    for other_dir in ("midtrain", "anneal", "sft", "pref", "rl"):
+        assert not (out_dir / other_dir).exists()
+

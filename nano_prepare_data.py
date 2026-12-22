@@ -32,6 +32,7 @@ os.environ.setdefault("PJRT_DEVICE", "CPU")
 os.environ.setdefault("TPU_SKIP_MDS_QUERY", "1")
 os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
 
+from nano_config import load_nano_config, save_resolved_config
 from nano_scrubber import (
     BoundedMinHashDeduplicator,
     Decontaminator,
@@ -832,91 +833,144 @@ def _load_rl_prompts(
 # ---------------------------------------------------------------------------
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Single-owner nano data pipeline (DataClean).")
-    p.add_argument("--stage", choices=_STAGES, default="ablation")
-    p.add_argument("--output-dir", required=True)
-    p.add_argument("--vocab-size", type=int, default=16384)
-    p.add_argument("--stage1-ratio", type=float, default=0.80)
-    p.add_argument("--min-frequency", type=int, default=2)
-    p.add_argument("--target-tokens", type=int, default=5_000_000)
-    p.add_argument("--shard-tokens", type=int, default=50_000_000)
-    p.add_argument("--tokenizer-train-docs", type=int, default=50_000)
-    p.add_argument("--val-target-bytes", type=int, default=512_000)
-    p.add_argument("--val-max-docs", type=int, default=256)
-    p.add_argument("--fineweb-repo", default=DEFAULT_FINEWEB_REPO)
-    p.add_argument("--dclm-repo", default=DEFAULT_DCLM_REPO)
-    p.add_argument("--cosmopedia-ratio", type=float, default=0.05)
-    p.add_argument("--eval-jsonl", default=None)
-    p.add_argument("--pref-jsonl", default=None)
-    p.add_argument("--enable-minhash", action="store_true")
-    p.add_argument("--minhash-threshold", type=float, default=0.80)
-    p.add_argument("--minhash-max-docs", type=int, default=100_000)
-    p.add_argument("--workers", type=int, default=_default_worker_count())
-    p.add_argument("--batch-size", type=int, default=512)
-    p.add_argument("--flush-every-shards", type=int, default=8)
-    p.add_argument("--flush-interval-seconds", type=float, default=300.0)
-    p.add_argument("--compress", choices=("none", "zstd"), default="zstd")
-    p.add_argument("--zstd-level", type=int, default=3)
-    p.add_argument("--hf-upload-repo", default=None)
-    p.add_argument("--hf-path-prefix", default="nano")
-    p.add_argument("--hf-token", default=None)
-    p.add_argument("--cursor-file", default=None)
-    p.add_argument("--no-resume-from-hf", action="store_true")
-    p.add_argument("--synthetic-smoke", action="store_true")
-    p.add_argument("--seed", type=int, default=42)
-    p.add_argument("--midtrain-max-docs", type=int, default=2000)
-    p.add_argument("--sft-max-rows", type=int, default=2000)
-    p.add_argument("--pref-max-rows", type=int, default=1000)
-    p.add_argument("--rl-max-prompts", type=int, default=1000)
+    p = argparse.ArgumentParser(
+        description="Config-driven single-owner nano data pipeline (DataClean)."
+    )
+    p.add_argument("--config", required=True, help="Path to strict YAML config file.")
+    p.add_argument(
+        "--set",
+        dest="overrides",
+        action="append",
+        default=[],
+        help="Dotted YAML override, e.g. run.stage=tokenizer_sweep or sources[2].weight=0.0",
+    )
+    p.add_argument(
+        "--synthetic-smoke",
+        action="store_true",
+        help="Run offline using synthetic prose while still enforcing the YAML schema.",
+    )
     return p.parse_args(argv)
+
+
+def _clean_doc_from_config(
+    raw_text: str,
+    scrubber_cfg: Mapping[str, Any],
+    *,
+    stats: FilterStats,
+    language: str | None = None,
+    language_score: float | None = None,
+) -> str | None:
+    english_filter = bool(scrubber_cfg["english_filter"])
+    return clean_nano_document(
+        raw_text,
+        stats=stats,
+        min_chars=int(scrubber_cfg["min_chars"]),
+        max_chars=int(scrubber_cfg["max_chars"]),
+        drop_overlong=bool(scrubber_cfg.get("drop_overlong", False)),
+        max_dup_line_ratio=float(scrubber_cfg["max_dup_line_ratio"]),
+        max_rep_5gram_ratio=float(scrubber_cfg["max_rep_5gram_ratio"]),
+        min_english_score=float(scrubber_cfg.get("min_english_score", 0.80)) if english_filter else 0.0,
+        language=language if english_filter else None,
+        language_score=language_score if english_filter else None,
+        enable_ftfy=(scrubber_cfg["repair_mojibake"] == "conditional_ftfy"),
+        enable_html_strip=bool(scrubber_cfg["strip_html"]),
+        enable_pii_redaction=bool(scrubber_cfg["redact_pii"]),
+        enable_boilerplate_strip=bool(scrubber_cfg["strip_boilerplate"]),
+    )
+
+
+def _parse_variant_ratios(variants: Sequence[str], default_ratio: float) -> list[float]:
+    ratios: list[float] = []
+    for v in variants:
+        if v == "bpe":
+            continue
+        if v == "superbpe":
+            ratios.append(float(default_ratio))
+        elif v.startswith("superbpe_"):
+            ratios.append(float(v.split("_", 1)[1]))
+    return ratios
+
+
+def _upload_metadata_files(
+    *,
+    repo_id: str,
+    path_prefix: str,
+    token: str | None,
+    private: bool,
+    files: Sequence[Path],
+) -> None:
+    from huggingface_hub import HfApi
+
+    api = HfApi(token=token)
+    api.create_repo(repo_id=repo_id, repo_type="dataset", private=private, exist_ok=True)
+    for fp in files:
+        if fp.is_file():
+            api.upload_file(
+                path_or_fileobj=str(fp),
+                path_in_repo=f"{path_prefix.rstrip('/')}/{fp.name}",
+                repo_id=repo_id,
+                repo_type="dataset",
+                token=token,
+                commit_message=f"upload {fp.name}",
+            )
 
 
 def _sample_and_clean_pretrain_docs(
     *,
     mix_specs: Sequence[Mapping[str, Any]],
     max_docs: int,
+    scrubber_cfg: Mapping[str, Any],
     hf_token: str | None,
     prefetch_root: Path,
     stats: FilterStats,
-    exact_dedup: ExactTextDeduplicator,
+    exact_dedup: ExactTextDeduplicator | None,
     minhash_dedup: BoundedMinHashDeduplicator | None,
     decontam: Decontaminator | None,
     cursor_map: dict[str, dict[str, Any]],
     synthetic_smoke: bool,
     seed: int = 42,
     synthetic_prefix: str = "pretrain",
+    batch_size: int = 512,
 ) -> list[str]:
     """Collect cleaned, cross-dataset deduped, and decontaminated documents."""
+    active_specs = [s for s in mix_specs if float(s.get("weight", 0.0)) > 0.0]
+
+    def _accept_cleaned(c: str | None) -> str | None:
+        if c is None:
+            return None
+        if exact_dedup is not None and exact_dedup.is_duplicate(c):
+            stats.dropped_exact_dedup += 1
+            return None
+        if minhash_dedup is not None and minhash_dedup.is_duplicate(c):
+            stats.dropped_minhash_dedup += 1
+            return None
+        if decontam is not None:
+            reason = decontam.is_contaminated(c)
+            if reason == "sha1":
+                stats.dropped_decontam_sha1 += 1
+                return None
+            if reason == "13gram":
+                stats.dropped_decontam_13gram += 1
+                return None
+        return c
+
     if synthetic_smoke:
         raw_docs = _generate_synthetic_docs(max_docs * 2, seed=seed, prefix=synthetic_prefix)
         cleaned_out: list[str] = []
         for raw in raw_docs:
             if len(cleaned_out) >= max_docs:
                 break
-            c = clean_nano_document(raw, stats=stats)
-            if c is None:
-                continue
-            if exact_dedup.is_duplicate(c):
-                stats.dropped_exact_dedup += 1
-                continue
-            if minhash_dedup is not None and minhash_dedup.is_duplicate(c):
-                stats.dropped_minhash_dedup += 1
-                continue
-            if decontam is not None:
-                reason = decontam.is_contaminated(c)
-                if reason == "sha1":
-                    stats.dropped_decontam_sha1 += 1
-                    continue
-                if reason == "13gram":
-                    stats.dropped_decontam_13gram += 1
-                    continue
-            cleaned_out.append(c)
+            c = _clean_doc_from_config(raw, scrubber_cfg, stats=stats)
+            kept = _accept_cleaned(c)
+            if kept is not None:
+                cleaned_out.append(kept)
         return cleaned_out
 
     cleaned_out = []
-    for spec in mix_specs:
+    for spec in active_specs:
         target = max(1, int(max_docs * float(spec["weight"])))
         name = str(spec["name"])
+        text_col = str(spec.get("text_column") or "").strip()
         cstate = cursor_map.setdefault(
             name,
             {"exhausted": False, "file_idx": 0, "row_group": 0, "row_offset": 0, "tokens_emitted": 0},
@@ -927,37 +981,30 @@ def _sample_and_clean_pretrain_docs(
             cursor_state=cstate,
             hf_token=hf_token,
             prefetch_root=prefetch_root,
+            batch_size=batch_size,
         ):
             cursor_map[name] = next_cursor
-            raw_text = _pick_text_column(row)
+            raw_text: str | None = None
+            if text_col and isinstance(row.get(text_col), str) and row[text_col].strip():
+                raw_text = row[text_col]
+            else:
+                raw_text = _pick_text_column(row)
             if raw_text is None:
                 stats.seen += 1
                 stats.dropped_empty += 1
                 continue
             lang, lang_score = _extract_language(row)
-            c = clean_nano_document(
+            c = _clean_doc_from_config(
                 raw_text,
+                scrubber_cfg,
                 stats=stats,
                 language=lang,
                 language_score=lang_score,
             )
-            if c is None:
+            kept = _accept_cleaned(c)
+            if kept is None:
                 continue
-            if exact_dedup.is_duplicate(c):
-                stats.dropped_exact_dedup += 1
-                continue
-            if minhash_dedup is not None and minhash_dedup.is_duplicate(c):
-                stats.dropped_minhash_dedup += 1
-                continue
-            if decontam is not None:
-                reason = decontam.is_contaminated(c)
-                if reason == "sha1":
-                    stats.dropped_decontam_sha1 += 1
-                    continue
-                if reason == "13gram":
-                    stats.dropped_decontam_13gram += 1
-                    continue
-            cleaned_out.append(c)
+            cleaned_out.append(kept)
             added += 1
             if added >= target or len(cleaned_out) >= max_docs:
                 break
@@ -968,52 +1015,72 @@ def _sample_and_clean_pretrain_docs(
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    out_dir = Path(args.output_dir).expanduser().resolve()
+    cfg = load_nano_config(args.config, overrides=args.overrides)
+
+    run_cfg = cfg["run"]
+    sources_cfg = cfg["sources"]
+    scrubber_cfg = cfg["scrubber"]
+    dedup_cfg = cfg["dedup"]
+    tok_cfg = cfg["tokenizer"]
+    val_cfg = cfg["validation"]
+    pack_cfg = cfg["packing"]
+    upload_cfg = cfg["upload"]
+
+    stage = str(run_cfg["stage"])
+    seed = int(run_cfg["seed"])
+    target_tokens = int(run_cfg["target_tokens"])
+    workers = int(run_cfg["workers"]) if run_cfg.get("workers") else _default_worker_count()
+    batch_size = int(run_cfg["batch_size"]) if run_cfg.get("batch_size") else 512
+
+    out_dir = Path(str(run_cfg["output_dir"])).expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     prefetch_root = out_dir / "_prefetch"
     prefetch_root.mkdir(parents=True, exist_ok=True)
-    hf_token = _resolve_hf_token(args.hf_token)
 
-    if args.hf_upload_repo:
+    # Persist secret-free resolved config immediately at startup.
+    resolved_cfg_path = save_resolved_config(cfg, out_dir)
+
+    # Secrets strictly come from the env var named in upload.token_env.
+    token_env = str(upload_cfg["token_env"])
+    hf_token = os.environ.get(token_env) or None
+    hf_repo = upload_cfg["hf_repo"]
+    path_prefix = str(upload_cfg["path_prefix"])
+    private = bool(upload_cfg["private"])
+    upload_enabled = bool(hf_repo) and not bool(args.synthetic_smoke)
+
+    if upload_enabled:
         enable_hf_xet()
 
-    stages = (
-        ["tokenizer_sweep", "ablation", "midtrain", "anneal", "sft", "pref", "rl"]
-        if args.stage == "all"
-        else [args.stage]
-    )
-
     stats = FilterStats()
-    exact_dedup = ExactTextDeduplicator(algo="sha1")
+    exact_dedup = ExactTextDeduplicator(algo="sha1") if bool(dedup_cfg["exact_hash"]) else None
     minhash_dedup = (
         BoundedMinHashDeduplicator(
-            threshold=args.minhash_threshold,
-            max_docs=args.minhash_max_docs,
-            seed=args.seed,
+            threshold=float(dedup_cfg.get("minhash_threshold", 0.80)),
+            max_docs=int(dedup_cfg.get("minhash_max_docs", 100_000)),
+            seed=seed,
         )
-        if args.enable_minhash
+        if bool(dedup_cfg["minhash"])
         else None
     )
 
-    mix_specs = build_pretrain_mix(
-        fineweb_repo=args.fineweb_repo,
-        dclm_repo=args.dclm_repo,
-        cosmopedia_ratio=args.cosmopedia_ratio,
+    print(
+        f"[nano_data] config={args.config} stage={stage} synthetic={args.synthetic_smoke} "
+        f"sources={[(s['name'], s['repo_id'], s['weight']) for s in sources_cfg]}"
     )
-    print(f"[nano_data] stage={args.stage} synthetic={args.synthetic_smoke} mix={mix_specs}")
 
     cursor_map: dict[str, dict[str, Any]] = {}
-    if args.cursor_file and Path(args.cursor_file).exists():
-        saved = load_pack_cursor(args.cursor_file)
+    cursor_file = out_dir / f"{stage}_cursor.json"
+    if cursor_file.exists():
+        saved = load_pack_cursor(cursor_file)
         cursor_map = dict(saved.get("cursors") or {})
-        print(f"[nano_data] Resumed cursor from {args.cursor_file}: {list(cursor_map.keys())}")
-    elif args.hf_upload_repo and not args.no_resume_from_hf:
-        remote_cursor_path = default_remote_cursor_path(args.hf_path_prefix, stage=args.stage)
+        print(f"[nano_data] Resumed cursor from {cursor_file}: {list(cursor_map.keys())}")
+    elif upload_enabled and hf_repo:
+        remote_cursor_path = default_remote_cursor_path(path_prefix, stage=stage)
         try:
             rstate = load_hf_resume_state(
-                repo_id=args.hf_upload_repo,
-                path_prefix=args.hf_path_prefix,
-                stage=args.stage,
+                repo_id=hf_repo,
+                path_prefix=path_prefix,
+                stage=stage,
                 token=hf_token,
                 remote_cursor_path=remote_cursor_path,
             )
@@ -1023,54 +1090,52 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:
             print(f"[nano_data] No remote HF cursor found ({exc}); starting fresh.")
 
-    # Always prepare RL prompts early so decontamination protects them.
-    rl_prompts = _load_rl_prompts(
-        hf_token=hf_token,
-        max_prompts=args.rl_max_prompts,
-        synthetic_smoke=args.synthetic_smoke,
-    )
+    meta_artifacts: list[Path] = [resolved_cfg_path]
+    decontam_enabled = bool(dedup_cfg["decontam_13gram"])
+    eval_jsonl = dedup_cfg.get("eval_jsonl")
 
-    # Sample and clean val_docs FIRST (capped by raw UTF-8 bytes / max docs before tokenization).
-    val_candidates = _sample_and_clean_pretrain_docs(
-        mix_specs=mix_specs,
-        max_docs=max(4, args.val_max_docs),
-        hf_token=hf_token,
-        prefetch_root=prefetch_root,
-        stats=stats,
-        exact_dedup=exact_dedup,
-        minhash_dedup=minhash_dedup,
-        decontam=None,
-        cursor_map=cursor_map,
-        synthetic_smoke=args.synthetic_smoke,
-        seed=args.seed + 7,
-        synthetic_prefix="val",
-    )
-    val_docs: list[str] = []
-    val_bytes_acc = 0
-    for d in val_candidates:
-        db = len(d.encode("utf-8"))
-        if val_docs and args.val_target_bytes > 0 and (val_bytes_acc + db) > args.val_target_bytes:
-            break
-        val_docs.append(d)
-        val_bytes_acc += db
+    if stage in {"tokenizer_sweep", "ablation", "pretrain"}:
+        # Sample and clean val_docs FIRST (raw UTF-8 byte / doc cap before tokenization).
+        val_candidates = _sample_and_clean_pretrain_docs(
+            mix_specs=sources_cfg,
+            max_docs=int(val_cfg["max_docs"]),
+            scrubber_cfg=scrubber_cfg,
+            hf_token=hf_token,
+            prefetch_root=prefetch_root,
+            stats=stats,
+            exact_dedup=exact_dedup,
+            minhash_dedup=minhash_dedup,
+            decontam=None,
+            cursor_map=cursor_map,
+            synthetic_smoke=args.synthetic_smoke,
+            seed=seed + 7,
+            synthetic_prefix="val",
+            batch_size=batch_size,
+        )
+        val_docs: list[str] = []
+        val_bytes_acc = 0
+        target_val_bytes = int(val_cfg["target_bytes"])
+        for d in val_candidates:
+            db = len(d.encode("utf-8"))
+            if val_docs and (val_bytes_acc + db) > target_val_bytes:
+                break
+            val_docs.append(d)
+            val_bytes_acc += db
 
-    # Wired decontamination: ALWAYS include val_docs, rl_prompts, and --eval-jsonl.
-    decontam = Decontaminator(
-        eval_texts=[*val_docs, *(r["question"] for r in rl_prompts)],
-        eval_jsonl=args.eval_jsonl,
-        ngram_size=13,
-    )
+        decontam = (
+            Decontaminator(
+                eval_texts=val_docs,
+                eval_jsonl=eval_jsonl,
+                ngram_size=13,
+            )
+            if decontam_enabled
+            else None
+        )
 
-    # Tokenizer training / sweep / ablation stages.
-    tok_bpe_dir = out_dir / "tokenizer_bpe"
-    tok_sp_dir = out_dir / "tokenizer_superbpe"
-    eos_id = 0
-    vocab_actual = int(args.vocab_size)
-
-    if any(s in stages for s in ("tokenizer_sweep", "ablation", "pretrain")):
         tok_train_docs = _sample_and_clean_pretrain_docs(
-            mix_specs=mix_specs,
-            max_docs=max(16, args.tokenizer_train_docs),
+            mix_specs=sources_cfg,
+            max_docs=int(tok_cfg["train_docs"]),
+            scrubber_cfg=scrubber_cfg,
             hf_token=hf_token,
             prefetch_root=prefetch_root,
             stats=stats,
@@ -1079,59 +1144,92 @@ def main(argv: list[str] | None = None) -> int:
             decontam=decontam,
             cursor_map=cursor_map,
             synthetic_smoke=args.synthetic_smoke,
-            seed=args.seed + 19,
+            seed=seed + 19,
+            batch_size=batch_size,
         )
 
-        if "tokenizer_sweep" in stages:
-            sweep = run_tokenizer_sweep(
+        vocab_size = int(tok_cfg["vocab_size"])
+        stage1_ratio = float(tok_cfg["stage1_ratio"])
+        min_freq = int(tok_cfg["min_frequency"])
+        variants = list(tok_cfg["variants"])
+
+        if stage == "tokenizer_sweep":
+            sweep_ratios = _parse_variant_ratios(variants, stage1_ratio) or [stage1_ratio]
+            sweep_path = out_dir / "tokenizer_sweep.json"
+            run_tokenizer_sweep(
                 tok_train_docs,
                 val_docs,
-                vocab_size=args.vocab_size,
-                min_frequency=args.min_frequency,
-                output_json=out_dir / "tokenizer_sweep.json",
+                vocab_size=vocab_size,
+                min_frequency=min_freq,
+                stage1_ratios=sweep_ratios,
+                output_json=sweep_path,
                 output_dir=out_dir / "tokenizers_sweep",
             )
-            print(f"[nano_data] Saved tokenizer sweep to {out_dir / 'tokenizer_sweep.json'}")
+            meta_artifacts.append(sweep_path)
+            print(f"[nano_data] Saved tokenizer sweep to {sweep_path}")
+        else:
+            # ablation / pretrain: strictly pack ONLY tokenizer + val + train shards.
+            want_bpe = "bpe" in variants
+            want_sp = any(v == "superbpe" or v.startswith("superbpe_") for v in variants)
+            tok_bpe_dir = out_dir / "tokenizer_bpe"
+            tok_sp_dir = out_dir / "tokenizer_superbpe"
 
-        if any(s in stages for s in ("ablation", "pretrain")):
-            bpe_tok = build_qna_bpe_tokenizer(
-                tok_train_docs,
-                vocab_size=args.vocab_size,
-                min_frequency=args.min_frequency,
-                output_dir=tok_bpe_dir,
-            )
-            sp_tok = build_qna_superbpe_tokenizer(
-                tok_train_docs,
-                vocab_size=args.vocab_size,
-                stage1_ratio=args.stage1_ratio,
-                min_frequency=args.min_frequency,
-                output_dir=tok_sp_dir,
-            )
-            sp_ids = validate_qna_tokenizer(sp_tok)
-            eos_id = int(sp_tok.eos_token_id)
-            vocab_actual = len(sp_tok)
-            print(f"[nano_data] Built BPE ({len(bpe_tok)}) & SuperBPE ({len(sp_tok)}), eos_id={eos_id}")
+            bpe_tok = None
+            sp_tok = None
+            if want_bpe:
+                bpe_tok = build_qna_bpe_tokenizer(
+                    tok_train_docs,
+                    vocab_size=vocab_size,
+                    min_frequency=min_freq,
+                    output_dir=tok_bpe_dir,
+                )
+            if want_sp:
+                sp_tok = build_qna_superbpe_tokenizer(
+                    tok_train_docs,
+                    vocab_size=vocab_size,
+                    stage1_ratio=stage1_ratio,
+                    min_frequency=min_freq,
+                    output_dir=tok_sp_dir,
+                )
+                validate_qna_tokenizer(sp_tok)
 
-            # Critical byte-parity validation shards (NO max_tokens truncation!).
-            val_meta = pack_validation_parity(
-                val_docs,
-                output_dir=out_dir,
-                bpe_tok_dir=tok_bpe_dir,
-                superbpe_tok_dir=tok_sp_dir,
-                bpe_vocab_size=len(bpe_tok),
-                superbpe_vocab_size=len(sp_tok),
-                eos_id=eos_id,
-                workers=args.workers,
-            )
-            print(f"[nano_data] val_meta.json: {json.dumps(val_meta, sort_keys=True)}")
+            ref_tok = sp_tok if sp_tok is not None else bpe_tok
+            assert ref_tok is not None
+            eos_id = int(ref_tok.eos_token_id)
 
-            # Pack train shards (for ablation pack BOTH BPE & SuperBPE on identical cleaned docs).
+            if bpe_tok is not None and sp_tok is not None:
+                val_meta = pack_validation_parity(
+                    val_docs,
+                    output_dir=out_dir,
+                    bpe_tok_dir=tok_bpe_dir,
+                    superbpe_tok_dir=tok_sp_dir,
+                    bpe_vocab_size=len(bpe_tok),
+                    superbpe_vocab_size=len(sp_tok),
+                    eos_id=eos_id,
+                    workers=workers,
+                )
+                meta_artifacts.append(out_dir / "val_meta.json")
+                print(f"[nano_data] val_meta.json: {json.dumps(val_meta, sort_keys=True)}")
+            elif sp_tok is not None:
+                sp_val_ids = _encode_docs_batched(val_docs, tokenizer_dir=tok_sp_dir, eos_id=eos_id, workers=workers)
+                pack_token_documents_to_shards(
+                    sp_val_ids,
+                    out_dir / "shards_superbpe" / "val",
+                    vocab_size=len(sp_tok),
+                    token_dtype=str(pack_cfg["dtype"]),
+                    shard_prefix="val",
+                    shard_tokens=max(1, sum(len(x) for x in sp_val_ids) + 1),
+                    max_total_tokens=None,
+                    stage="val",
+                )
+
             train_docs = (
                 tok_train_docs
                 if args.synthetic_smoke
                 else _sample_and_clean_pretrain_docs(
-                    mix_specs=mix_specs,
-                    max_docs=max(32, args.target_tokens // 100),
+                    mix_specs=sources_cfg,
+                    max_docs=max(32, int(run_cfg.get("max_docs") or (target_tokens // 100))),
+                    scrubber_cfg=scrubber_cfg,
                     hf_token=hf_token,
                     prefetch_root=prefetch_root,
                     stats=stats,
@@ -1140,39 +1238,39 @@ def main(argv: list[str] | None = None) -> int:
                     decontam=decontam,
                     cursor_map=cursor_map,
                     synthetic_smoke=False,
-                    seed=args.seed + 31,
+                    seed=seed + 31,
+                    batch_size=batch_size,
                 )
             )
 
             uploader: AsyncShardBatchUploader | None = None
-            if args.hf_upload_repo:
+            if upload_enabled:
                 uploader = AsyncShardBatchUploader(maxsize=1)
 
             def _pack_train_arm(arm_name: str, tok_dir: Path, v_size: int) -> PackedShardSummary:
                 arm_out = out_dir / arm_name / "train"
                 encoded = _encode_docs_batched(
-                    train_docs, tokenizer_dir=tok_dir, eos_id=eos_id, workers=args.workers
+                    train_docs, tokenizer_dir=tok_dir, eos_id=eos_id, workers=workers, batch_size=batch_size
                 )
 
                 def _on_batch(manifests: list[Path], next_idx: int, b_tok: int, b_docs: int) -> None:
                     cursor_payload = {
-                        "stage": args.stage,
+                        "stage": stage,
                         "arm": arm_name,
                         "next_shard_index": next_idx,
                         "cursors": cursor_map,
                         "filter_stats": stats.to_dict(),
                     }
-                    if args.cursor_file:
-                        save_pack_cursor(args.cursor_file, cursor_payload)
-                    if uploader is not None and args.hf_upload_repo:
+                    save_pack_cursor(cursor_file, cursor_payload)
+                    if uploader is not None and hf_repo:
                         uploader.submit(
                             manifest_paths=manifests,
-                            repo_id=args.hf_upload_repo,
-                            path_prefix=f"{args.hf_path_prefix}/{arm_name}/train",
+                            repo_id=hf_repo,
+                            path_prefix=f"{path_prefix}/{arm_name}/train",
                             token=hf_token,
-                            compress=(args.compress == "zstd"),
-                            zstd_level=args.zstd_level,
-                            stage=args.stage,
+                            compress=bool(pack_cfg["compress_zstd"]),
+                            zstd_level=int(pack_cfg.get("zstd_level", 3)),
+                            stage=stage,
                             next_shard_index=next_idx,
                             cursor_payload=cursor_payload,
                         )
@@ -1181,59 +1279,74 @@ def main(argv: list[str] | None = None) -> int:
                     encoded,
                     arm_out,
                     vocab_size=v_size,
-                    token_dtype="uint16",
+                    token_dtype=str(pack_cfg["dtype"]),
                     shard_prefix="train",
-                    shard_tokens=args.shard_tokens,
-                    max_total_tokens=args.target_tokens,
-                    stage=args.stage,
-                    flush_every_shards=args.flush_every_shards if uploader else None,
-                    flush_interval_seconds=args.flush_interval_seconds if uploader else None,
-                    on_shard_batch=_on_batch if (uploader or args.cursor_file) else None,
+                    shard_tokens=int(pack_cfg["shard_tokens"]),
+                    max_total_tokens=target_tokens,
+                    stage=stage,
+                    flush_every_shards=int(pack_cfg["flush_every_shards"]) if uploader else None,
+                    flush_interval_seconds=float(pack_cfg["flush_interval_seconds"]) if uploader else None,
+                    on_shard_batch=_on_batch,
                 )
 
-            if "ablation" in stages:
+            if bpe_tok is not None and stage == "ablation":
                 _pack_train_arm("shards_bpe", tok_bpe_dir, len(bpe_tok))
-            _pack_train_arm("shards_superbpe", tok_sp_dir, vocab_actual)
+            if sp_tok is not None:
+                _pack_train_arm("shards_superbpe", tok_sp_dir, len(sp_tok))
 
             if uploader is not None:
                 uploader.close()
 
-    if "midtrain" in stages:
+    elif stage == "midtrain":
         mt_docs, mt_licenses = _iter_midtrain_docs(
             hf_token=hf_token,
-            max_docs=args.midtrain_max_docs,
+            max_docs=int(run_cfg.get("max_docs") or 2000),
             synthetic_smoke=args.synthetic_smoke,
         )
         mt_dir = out_dir / "midtrain"
         mt_dir.mkdir(parents=True, exist_ok=True)
-        (mt_dir / "midtrain_manifest.json").write_text(
+        mt_manifest = mt_dir / "midtrain_manifest.json"
+        mt_manifest.write_text(
             json.dumps({"doc_count": len(mt_docs), "licenses": mt_licenses}, indent=2) + "\n",
             encoding="utf-8",
         )
         with (mt_dir / "midtrain_docs.jsonl").open("w", encoding="utf-8") as fh:
             for d in mt_docs:
                 fh.write(json.dumps({"text": d}) + "\n")
+        meta_artifacts.append(mt_manifest)
 
-    if "anneal" in stages:
+    elif stage == "anneal":
         an_docs, an_licenses = _iter_anneal_docs(
             hf_token=hf_token,
-            max_docs=args.midtrain_max_docs,
+            max_docs=int(run_cfg.get("max_docs") or 2000),
             synthetic_smoke=args.synthetic_smoke,
         )
         an_dir = out_dir / "anneal"
         an_dir.mkdir(parents=True, exist_ok=True)
-        (an_dir / "anneal_manifest.json").write_text(
+        an_manifest = an_dir / "anneal_manifest.json"
+        an_manifest.write_text(
             json.dumps({"doc_count": len(an_docs), "licenses": an_licenses}, indent=2) + "\n",
             encoding="utf-8",
         )
         with (an_dir / "anneal_docs.jsonl").open("w", encoding="utf-8") as fh:
             for d in an_docs:
                 fh.write(json.dumps({"text": d}) + "\n")
+        meta_artifacts.append(an_manifest)
 
-    if "sft" in stages:
+    elif stage == "sft":
+        rl_prompts = _load_rl_prompts(
+            hf_token=hf_token,
+            max_prompts=int(run_cfg.get("max_docs") or 1000),
+            synthetic_smoke=args.synthetic_smoke,
+        )
+        decontam = Decontaminator(
+            eval_texts=[r["question"] for r in rl_prompts],
+            eval_jsonl=eval_jsonl,
+            ngram_size=13,
+        )
         sft_rows = _load_sft_rows(
             hf_token=hf_token,
-            max_rows=args.sft_max_rows,
+            max_rows=int(run_cfg.get("max_docs") or 2000),
             synthetic_smoke=args.synthetic_smoke,
             decontam=decontam,
             stats=stats,
@@ -1244,12 +1357,11 @@ def main(argv: list[str] | None = None) -> int:
             for r in sft_rows:
                 fh.write(json.dumps(r) + "\n")
 
-    if "pref" in stages:
+    elif stage == "pref":
         pref_rows = _load_pref_rows(
             hf_token=hf_token,
-            max_rows=args.pref_max_rows,
+            max_rows=int(run_cfg.get("max_docs") or 1000),
             synthetic_smoke=args.synthetic_smoke,
-            extra_jsonl=args.pref_jsonl,
         )
         pref_dir = out_dir / "pref"
         pref_dir.mkdir(parents=True, exist_ok=True)
@@ -1257,19 +1369,36 @@ def main(argv: list[str] | None = None) -> int:
             for r in pref_rows:
                 fh.write(json.dumps(r) + "\n")
 
-    if "rl" in stages:
+    elif stage == "rl":
+        rl_prompts = _load_rl_prompts(
+            hf_token=hf_token,
+            max_prompts=int(run_cfg.get("max_docs") or 1000),
+            synthetic_smoke=args.synthetic_smoke,
+        )
         rl_dir = out_dir / "rl"
         rl_dir.mkdir(parents=True, exist_ok=True)
         with (rl_dir / "rl_prompts.jsonl").open("w", encoding="utf-8") as fh:
             for r in rl_prompts:
                 fh.write(json.dumps(r) + "\n")
 
+    filter_stats_path = out_dir / "filter_stats.json"
     filter_stats_payload = stats.to_dict()
-    (out_dir / "filter_stats.json").write_text(
+    filter_stats_path.write_text(
         json.dumps(filter_stats_payload, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
     )
+    meta_artifacts.append(filter_stats_path)
     print(f"[nano_data] filter_stats: {json.dumps(filter_stats_payload, sort_keys=True)}")
+
+    if upload_enabled and hf_repo:
+        _upload_metadata_files(
+            repo_id=hf_repo,
+            path_prefix=path_prefix,
+            token=hf_token,
+            private=private,
+            files=meta_artifacts,
+        )
+
     return 0
 
 
