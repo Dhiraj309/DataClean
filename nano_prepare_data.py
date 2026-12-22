@@ -1221,18 +1221,18 @@ def main(argv: list[str] | None = None) -> int:
             cursor_map = dict(saved.get("cursors") or {})
             log_stage("STREAM", f"Resumed local cursor={cursor_file} sources={list(cursor_map.keys())}")
         elif upload_enabled and hf_repo:
-            remote_cursor_path = default_remote_cursor_path(path_prefix, stage=stage)
             try:
                 rstate = load_hf_resume_state(
-                    repo_id=hf_repo,
+                    hf_repo,
                     path_prefix=path_prefix,
                     stage=stage,
-                    token=hf_token,
-                    remote_cursor_path=remote_cursor_path,
+                    hf_token=hf_token,
                 )
-                if rstate and rstate.get("cursor"):
-                    cursor_map = dict(rstate["cursor"].get("cursors") or {})
-                    log_stage("STREAM", f"Resumed HF cursor={remote_cursor_path}")
+                if rstate and rstate.get("cursors"):
+                    cursor_map = dict(rstate["cursors"])
+                    log_stage("STREAM", f"Resumed HF cursor={rstate.get('remote_cursor_path')}")
+            except TypeError:
+                raise
             except Exception as exc:
                 log_stage("STREAM", f"No remote HF cursor found ({exc}); starting fresh.")
 

@@ -198,6 +198,8 @@ def build_qna_superbpe_tokenizer(
     vocab_size: int = 16384,
     stage1_ratio: float = 0.8,
     min_frequency: int = 2,
+    stage2_max_tokens: int | None = 8_000_000,
+    encode_batch_size: int = 512,
     output_dir: str | Path | None = None,
 ) -> Any:
     """Train a two-stage SuperBPE tokenizer with reserved tool special tokens.
@@ -267,28 +269,72 @@ def build_qna_superbpe_tokenizer(
     special_set = set(QNA_SPECIAL_TOKENS)
     special_id_set = {vocab[tok] for tok in QNA_SPECIAL_TOKENS if tok in vocab}
     id_to_tok: dict[int, str] = {tid: tok for tok, tid in vocab.items()}
+    max_tid = max(id_to_tok.keys(), default=0)
 
+    # Precomputed C-speed lookup table:
+    # - special token ID -> "\n" (barrier, dropped on split)
+    # - newline token ID ("Ċ") -> PUA char + "\n" (kept at segment end, then barrier)
+    # - normal token ID -> single PUA char
+    pua_lut: list[str] = [""] * (max_tid + 1)
+    for tid, tok_str in id_to_tok.items():
+        if tid in special_id_set or tok_str in special_set:
+            pua_lut[tid] = "\n"
+        elif "Ċ" in tok_str:
+            pua_lut[tid] = chr(PUA_BASE + tid) + "\n"
+        else:
+            pua_lut[tid] = chr(PUA_BASE + tid)
+
+    tok_cap = int(stage2_max_tokens) if (stage2_max_tokens is not None and stage2_max_tokens > 0) else None
+    batch_sz = max(1, int(encode_batch_size))
     pua_segments: list[str] = []
     present_pua: set[str] = set()
-    for doc in corpus:
-        enc = s1_backend.encode(doc, add_special_tokens=False)
-        seg: list[str] = []
-        for tid, tok_str in zip(enc.ids, enc.tokens):
-            if tid in special_id_set or tok_str in special_set:
-                if len(seg) >= 2:
-                    pua_segments.append("".join(seg))
-                seg = []
+    total_s1_tokens = 0
+    docs_encoded = 0
+
+    t_pua = time.monotonic()
+    last_log_t = t_pua
+    _log_stage(
+        "TOKENIZER",
+        f"Stage1->PUA encode START docs={len(corpus)} batch_size={batch_sz} stage2_max_tokens={tok_cap}",
+    )
+    for start in range(0, len(corpus), batch_sz):
+        chunk = corpus[start : start + batch_sz]
+        encs = s1_backend.encode_batch(chunk, add_special_tokens=False)
+        for enc in encs:
+            ids = enc.ids
+            if not ids:
                 continue
-            ch = chr(PUA_BASE + tid)
-            seg.append(ch)
-            present_pua.add(ch)
-            # Break segment at newline tokens (ByteLevel maps '\n' to 'Ċ')
-            if "Ċ" in tok_str:
+            total_s1_tokens += len(ids)
+            joined = "".join(map(pua_lut.__getitem__, ids))
+            for seg in joined.split("\n"):
                 if len(seg) >= 2:
-                    pua_segments.append("".join(seg))
-                seg = []
-        if len(seg) >= 2:
-            pua_segments.append("".join(seg))
+                    pua_segments.append(seg)
+                    present_pua.update(seg)
+            if tok_cap is not None and total_s1_tokens >= tok_cap:
+                break
+        docs_encoded += len(chunk)
+        now = time.monotonic()
+        if (now - last_log_t) >= 2.0 or (tok_cap is not None and total_s1_tokens >= tok_cap):
+            el = max(1e-6, now - t_pua)
+            _log_stage(
+                "TOKENIZER",
+                f"Stage1->PUA encode PROGRESS docs={docs_encoded}/{len(corpus)} "
+                f"rate={docs_encoded / el:.0f}_docs/s tokens={total_s1_tokens} "
+                f"segments={len(pua_segments)} elapsed_s={el:.2f}",
+            )
+            last_log_t = now
+        if tok_cap is not None and total_s1_tokens >= tok_cap:
+            break
+
+    pua_elapsed = time.monotonic() - t_pua
+    _log_stage(
+        "TOKENIZER",
+        f"Stage1->PUA encode END docs={docs_encoded} tokens={total_s1_tokens} "
+        f"segments={len(pua_segments)} alphabet={len(present_pua)} elapsed_s={pua_elapsed:.2f}",
+    )
+
+    # Free Stage 1 backend/JSON before allocating Stage 2 Rust BpeTrainer tables.
+    del s1_backend, s1_json
 
     num_new_merges = max(0, vocab_size - len(vocab))
     if pua_segments and num_new_merges > 0:
@@ -305,8 +351,10 @@ def build_qna_superbpe_tokenizer(
             initial_alphabet=sorted(present_pua),
         )
         s2_rust.train_from_iterator(pua_segments, trainer=s2_rust_trainer)
+        del pua_segments
 
         s2_rust_json = json.loads(s2_rust.to_str())
+        del s2_rust
         _log_stage(
             "TOKENIZER",
             f"Stage2(Rust-PUA) END raw_merges={len(s2_rust_json['model']['merges'])} elapsed_s={time.monotonic() - t_s2:.2f}",
@@ -355,19 +403,19 @@ def build_qna_superbpe_tokenizer(
 
 
 def count_cross_whitespace_merges(tokenizer: Any) -> int:
-    """Count vocab tokens containing an interior ByteLevel space (``Ġ``) after non-space chars."""
+    """Count vocab tokens containing an interior ByteLevel space (``Ġ``) between non-whitespace."""
     vocab = tokenizer.get_vocab()
     special_set = set(QNA_SPECIAL_TOKENS)
+    ws_chars = "ĠĊčĉ"
     count = 0
     for tok in vocab:
         if tok in special_set:
             continue
-        # ByteLevel encodes ASCII space ' ' as 'Ġ'. A cross-whitespace merge has 'Ġ'
-        # preceded by at least one non-space character (or followed by non-space after interior 'Ġ').
-        if "Ġ" in tok:
-            stripped = tok.lstrip("Ġ")
-            if "Ġ" in stripped and not stripped.endswith("Ġ"):
-                count += 1
+        # Strip leading/trailing ByteLevel whitespace (space/newline/CR/tab) so
+        # whitespace-only tokens like "ĠĠĊ" or "ĊĠĊ" are not miscounted as xws merges.
+        trimmed = tok.strip(ws_chars)
+        if "Ġ" in trimmed:
+            count += 1
     return count
 
 

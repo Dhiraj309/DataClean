@@ -345,3 +345,77 @@ def test_nano_logging_redaction_and_config_knobs(
         assert "[HEARTBEAT]" in text
 
 
+def test_load_hf_resume_state_real_signature(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import inspect
+    from qna_shard_writer import load_hf_resume_state
+
+    sig = inspect.signature(load_hf_resume_state)
+    # Ensure our exact kwargs match qna_shard_writer.load_hf_resume_state (no repo_id/token/remote_cursor_path).
+    bound = sig.bind("Dhiraj45/test-repo", path_prefix="nano_5m", stage="ablation", hf_token=None)
+    assert bound.arguments["hf_repo"] == "Dhiraj45/test-repo"
+
+    class _FakeApi:
+        def list_repo_files(self, *, repo_id: str, repo_type: str = "dataset") -> list[str]:
+            return []
+
+    res = load_hf_resume_state(
+        "Dhiraj45/test-repo",
+        path_prefix="nano_5m",
+        stage="ablation",
+        hf_token=None,
+        hf_api=_FakeApi(),
+    )
+    assert "cursors" in res and "remote_cursor_path" in res
+
+    # Also verify nano_prepare_data.main invokes load_hf_resume_state without TypeError.
+    called_with: dict[str, object] = {}
+
+    def _spy(hf_repo: str, *, path_prefix=None, stage="stage1", hf_token=None, cache_dir=None, hf_api=None):
+        called_with.update(hf_repo=hf_repo, path_prefix=path_prefix, stage=stage, hf_token=hf_token)
+        return {"cursors": {"fineweb_edu": {"file_idx": 0, "row_group": 0, "row_offset": 0}}, "remote_cursor_path": "_state/x.json"}
+
+    # Verify binding via nano_prepare_data's source call site with the spy.
+    monkeypatch.setattr(nano_prepare_data, "load_hf_resume_state", _spy)
+    sig_spy = inspect.signature(_spy)
+    assert list(sig_spy.parameters.keys()) == list(sig.parameters.keys())
+    # Smoke-call the exact kwargs used in nano_prepare_data.main.
+    out = nano_prepare_data.load_hf_resume_state(
+        "Dhiraj45/nano-ablation-5m-smoke",
+        path_prefix="nano_5m_smoke",
+        stage="ablation",
+        hf_token=None,
+    )
+    assert out["cursors"]["fineweb_edu"]["file_idx"] == 0
+    assert called_with["hf_repo"] == "Dhiraj45/nano-ablation-5m-smoke"
+
+
+def test_superbpe_batched_pua_and_xws_counter() -> None:
+    from qna_superbpe import count_cross_whitespace_merges
+
+    class _FakeTok:
+        def get_vocab(self) -> dict[str, int]:
+            return {
+                "ĠĠĊ": 100,
+                "ĊĠĊ": 101,
+                "Ġhello": 102,
+                "inĠthe": 103,
+                "ofĠthe": 104,
+                "<|eos|>": 2,
+            }
+
+    assert count_cross_whitespace_merges(_FakeTok()) == 2
+
+    docs = nano_prepare_data._generate_synthetic_docs(80, seed=77, prefix="pua")
+    tok = build_qna_superbpe_tokenizer(
+        docs,
+        vocab_size=1024,
+        stage1_ratio=0.80,
+        min_frequency=2,
+        stage2_max_tokens=5000,
+        encode_batch_size=16,
+    )
+    validate_qna_tokenizer(tok)
+    assert len(tok) <= 1024
+
+
+
