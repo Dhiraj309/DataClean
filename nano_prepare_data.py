@@ -342,10 +342,10 @@ def _iter_source_rows_with_cursor(
     text_col = str(spec.get("text_column") or "").strip()
     text_columns = [text_col] if text_col else ["text", "content", "document", "passage"]
 
-    resolved_repo = repo_id
+    resolved_revision: str | None = None
     entries: list[Any] = []
     try:
-        resolved_repo, entries = discover_source_parquet_files(
+        resolved_revision, entries = discover_source_parquet_files(
             repo_id,
             config_name=cfg,
             data_dir=path_prefix,
@@ -364,7 +364,7 @@ def _iter_source_rows_with_cursor(
             cfg = FALLBACK_FINEWEB_CONFIG
             path_prefix = "sample/100BT"
             try:
-                resolved_repo, entries = discover_source_parquet_files(
+                resolved_revision, entries = discover_source_parquet_files(
                     repo_id,
                     config_name=cfg,
                     data_dir=path_prefix,
@@ -379,10 +379,19 @@ def _iter_source_rows_with_cursor(
             log_stage("STREAM", f"Parquet discovery failed for {repo_id}: {exc}")
 
     if entries:
+        assert "/" in repo_id, (
+            f"QnaParquetDomainReader requires 'namespace/name' repo_id, got {repo_id!r} "
+            f"(resolved_revision={resolved_revision!r})."
+        )
+        log_stage(
+            "STREAM",
+            f"Parquet discovered source={source_name} repo_id={repo_id} "
+            f"revision={resolved_revision} files={len(entries)}",
+        )
         pf = prefetcher if prefetcher is not None else SingleFilePrefetcher(prefetch_root, hf_token)
         reader = QnaParquetDomainReader(
             source_key=source_name,
-            repo_id=resolved_repo,
+            repo_id=repo_id,
             files=entries,
             text_columns=text_columns,
             format_messages=False,

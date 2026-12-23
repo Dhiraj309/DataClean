@@ -613,5 +613,64 @@ def test_tokenizer_load_from_reuses_locked_tokenizer(tmp_path: Path) -> None:
     assert "LOADED path=" in log_text
 
 
+def test_discover_parquet_revision_not_passed_as_repo_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from qna_parquet_stream import ParquetFileEntry
+
+    sha = "be6b2a50d3a9c60d330c45384e80c7863cd3a25d"
+    repo_id = "HuggingFaceFW/fineweb_edu_100BT-shuffled"
+    entry = ParquetFileEntry(
+        path="data/train-00000-of-00100.parquet",
+        size=3 * 1024**3,  # > 2 GiB so QnaParquetDomainReader builds the hf:// URI path
+        revision=sha,
+    )
+
+    def _fake_discover(rid, *, config_name=None, data_dir=None, split="train", token=None, local_files=None, hf_api=None):
+        assert rid == repo_id
+        return sha, [entry]
+
+    captured: dict[str, object] = {}
+
+    class _FakeReader:
+        def __init__(self, *, source_key, repo_id, files, text_columns, format_messages=False, cursor=None, batch_size=1024, prefetcher, hfs=None):
+            captured["repo_id"] = repo_id
+            captured["uri"] = f"hf://datasets/{repo_id}@{files[0].revision}/{files[0].path}"
+            self._done = False
+
+        def next_batch(self):
+            if self._done:
+                return None
+            self._done = True
+            return (
+                [{"text": "Clean sample row text."}],
+                [{"file_idx": 0, "row_group": 0, "row_offset": 1, "tokens_emitted": 0}],
+            )
+
+    monkeypatch.setattr(nano_prepare_data, "discover_source_parquet_files", _fake_discover)
+    monkeypatch.setattr(nano_prepare_data, "QnaParquetDomainReader", _FakeReader)
+
+    rows = list(
+        nano_prepare_data._iter_source_rows_with_cursor(
+            {
+                "name": "fineweb_edu",
+                "repo_id": repo_id,
+                "config": None,
+                "split": "train",
+                "text_column": "text",
+                "path_prefix": "data",
+            },
+            cursor_state={"file_idx": 0, "row_group": 0, "row_offset": 0, "tokens_emitted": 0},
+            hf_token=None,
+            prefetch_root=tmp_path,
+        )
+    )
+    assert len(rows) == 1
+    assert captured["repo_id"] == repo_id
+    assert captured["repo_id"] != sha
+    assert captured["uri"] == f"hf://datasets/{repo_id}@{sha}/data/train-00000-of-00100.parquet"
+
+
+
 
 
