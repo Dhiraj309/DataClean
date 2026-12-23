@@ -671,6 +671,89 @@ def test_discover_parquet_revision_not_passed_as_repo_id(
     assert captured["uri"] == f"hf://datasets/{repo_id}@{sha}/data/train-00000-of-00100.parquet"
 
 
+def test_final_upload_entries_include_val_tokenizers_and_cursor(tmp_path: Path) -> None:
+    from qna_shard_writer import default_remote_cursor_path
+
+    out_dir = tmp_path / "out"
+    for rel in (
+        "tokenizer_bpe",
+        "tokenizer_superbpe",
+        "shards_bpe/val",
+        "shards_superbpe/val",
+    ):
+        (out_dir / rel).mkdir(parents=True, exist_ok=True)
+
+    (out_dir / "tokenizer_bpe" / "tokenizer.json").write_text("{}", encoding="utf-8")
+    (out_dir / "tokenizer_superbpe" / "tokenizer.json").write_text("{}", encoding="utf-8")
+    for arm in ("shards_bpe/val", "shards_superbpe/val"):
+        (out_dir / arm / "val_00000.bin").write_bytes(b"\x01\x00\x02\x00")
+        (out_dir / arm / "val_00000.documents.u64").write_bytes(b"\x00" * 16)
+        (out_dir / arm / "val_00000.manifest.json").write_text("{}", encoding="utf-8")
+
+    val_meta = out_dir / "val_meta.json"
+    val_meta.write_text("{}", encoding="utf-8")
+    resolved_cfg = out_dir / "run_config.resolved.yaml"
+    resolved_cfg.write_text("run: {}\n", encoding="utf-8")
+    cursor_file = out_dir / "ablation_cursor.json"
+    cursor_file.write_text('{"cursors": {}}', encoding="utf-8")
+
+    entries = nano_prepare_data._collect_final_upload_entries(
+        out_dir=out_dir,
+        path_prefix="nano_5m_smoke",
+        meta_files=[resolved_cfg, val_meta],
+        cursor_file=cursor_file,
+        stage="ablation",
+        compress_zstd=True,
+        zstd_level=3,
+    )
+    remote_paths = {rp for _, rp in entries}
+    expected_cursor = default_remote_cursor_path("nano_5m_smoke", stage="ablation")
+    assert expected_cursor == "_state/nano_5m_smoke_cursor.json"
+    for must_have in (
+        "nano_5m_smoke/run_config.resolved.yaml",
+        "nano_5m_smoke/val_meta.json",
+        "nano_5m_smoke/tokenizer_bpe/tokenizer.json",
+        "nano_5m_smoke/tokenizer_superbpe/tokenizer.json",
+        "nano_5m_smoke/shards_bpe/val/val_00000.bin.zst",
+        "nano_5m_smoke/shards_bpe/val/val_00000.documents.u64.zst",
+        "nano_5m_smoke/shards_bpe/val/val_00000.manifest.json",
+        "nano_5m_smoke/shards_superbpe/val/val_00000.bin.zst",
+        "nano_5m_smoke/shards_superbpe/val/val_00000.documents.u64.zst",
+        "nano_5m_smoke/shards_superbpe/val/val_00000.manifest.json",
+        expected_cursor,
+    ):
+        assert must_have in remote_paths, f"Missing {must_have} in {sorted(remote_paths)}"
+
+
+def test_superbpe_exact_vocab_size_with_stage2_slack() -> None:
+    import random
+
+    words = [
+        "algorithm", "atmosphere", "architecture", "biology", "boundary", "browser",
+        "calendar", "carbon", "century", "channel", "circuit", "climate", "cluster",
+        "compiler", "compute", "concept", "context", "current", "database", "decade",
+        "density", "digital", "dynamic", "economy", "element", "energy", "engine",
+        "entropy", "feature", "finance", "formula", "freedom", "gallery", "gateway",
+        "general", "gravity", "habitat", "harvest", "history", "horizon", "journal",
+        "the", "and", "that", "with", "from", "into", "about", "which", "their",
+    ]
+    rng = random.Random(321)
+    corpus = [" ".join(rng.choices(words, k=30)) + "." for _ in range(800)]
+    for ratio in (0.80, 0.90):
+        tok = build_qna_superbpe_tokenizer(
+            corpus,
+            vocab_size=1024,
+            stage1_ratio=ratio,
+            min_frequency=2,
+            seed=42,
+        )
+        assert len(tok) == 1024, f"Expected exact vocab_size=1024 for ratio={ratio}, got {len(tok)}"
+        validate_qna_tokenizer(tok)
+        sample = corpus[0]
+        assert tok.decode(tok.encode(sample, add_special_tokens=False), skip_special_tokens=False) == sample
+
+
+
 
 
 

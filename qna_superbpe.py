@@ -345,15 +345,19 @@ def build_qna_superbpe_tokenizer(
 
     num_new_merges = max(0, vocab_size - len(vocab))
     if pua_segments and num_new_merges > 0:
+        # Request extra merge slack so PUA pairs that collide on an existing
+        # ByteLevel string (e.g. "Ġa"+"bc" vs "Ġab"+"c") are refilled by real
+        # Stage 2 merges instead of leaving vocab 1-3 tokens short of vocab_size.
+        merge_slack = min(512, max(64, num_new_merges // 4))
         t_s2 = time.monotonic()
         _log_stage(
             "TOKENIZER",
-            f"Stage2(Rust-PUA) START segments={len(pua_segments)} new_merges_target={num_new_merges}",
+            f"Stage2(Rust-PUA) START segments={len(pua_segments)} new_merges_target={num_new_merges} slack={merge_slack}",
         )
         s2_rust = Tokenizer(models.BPE())
         s2_rust.pre_tokenizer = pre_tokenizers.Split(pattern="\n", behavior="removed")
         s2_rust_trainer = trainers.BpeTrainer(
-            vocab_size=len(present_pua) + num_new_merges,
+            vocab_size=len(present_pua) + num_new_merges + merge_slack,
             min_frequency=max(1, int(min_frequency)),
             initial_alphabet=sorted(present_pua),
         )
@@ -362,14 +366,15 @@ def build_qna_superbpe_tokenizer(
 
         s2_rust_json = json.loads(s2_rust.to_str())
         del s2_rust
+        s2_raw_merges = s2_rust_json["model"]["merges"]
         _log_stage(
             "TOKENIZER",
-            f"Stage2(Rust-PUA) END raw_merges={len(s2_rust_json['model']['merges'])} elapsed_s={time.monotonic() - t_s2:.2f}",
+            f"Stage2(Rust-PUA) END raw_merges={len(s2_raw_merges)} elapsed_s={time.monotonic() - t_s2:.2f}",
         )
-        s2_raw_merges = s2_rust_json["model"]["merges"]
         pua_to_tok: dict[str, str] = {
             chr(PUA_BASE + tid): tok_str for tid, tok_str in id_to_tok.items()
         }
+        skipped_collisions = 0
         for raw_m in s2_raw_merges:
             if len(vocab) >= vocab_size:
                 break
@@ -384,9 +389,15 @@ def build_qna_superbpe_tokenizer(
             merged_tok = tok_a + tok_b
             pua_to_tok[pa + pb] = merged_tok
             if merged_tok in vocab or merged_tok in special_set:
+                skipped_collisions += 1
                 continue
             vocab[merged_tok] = len(vocab)
             merges.append((tok_a, tok_b))
+        if skipped_collisions > 0 or len(vocab) != vocab_size:
+            _log_stage(
+                "TOKENIZER",
+                f"Stage2 assembly vocab={len(vocab)}/{vocab_size} skipped_collisions={skipped_collisions}",
+            )
 
     s2_backend = Tokenizer(models.BPE(vocab=vocab, merges=merges, unk_token=UNK_TOKEN))
     s2_backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False)

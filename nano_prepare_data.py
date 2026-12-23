@@ -59,6 +59,7 @@ from qna_scrubber import (
 from qna_shard_writer import (
     AsyncShardBatchUploader,
     PackedShardSummary,
+    compress_file_zstd,
     default_remote_cursor_path,
     enable_hf_xet,
     load_hf_resume_state,
@@ -974,46 +975,114 @@ def _format_scrub_summary(
     return " ".join(parts)
 
 
+def _collect_final_upload_entries(
+    *,
+    out_dir: Path,
+    path_prefix: str,
+    meta_files: Sequence[Path],
+    cursor_file: Path | None,
+    stage: str,
+    compress_zstd: bool = False,
+    zstd_level: int = 3,
+    tok_bpe_dir: Path | None = None,
+    tok_sp_dir: Path | None = None,
+) -> list[tuple[Path, str]]:
+    """Build (local_path, path_in_repo) upload pairs for metadata, tokenizers, val shards, and cursor."""
+    prefix = path_prefix.strip("/")
+    entries: list[tuple[Path, str]] = []
+    seen_remote: set[str] = set()
+
+    def _add(local_path: Path, remote_path: str) -> None:
+        if not local_path.is_file() or remote_path in seen_remote:
+            return
+        seen_remote.add(remote_path)
+        entries.append((local_path, remote_path))
+
+    for fp in meta_files:
+        _add(Path(fp), f"{prefix}/{Path(fp).name}" if prefix else Path(fp).name)
+
+    for rel_sub, src_dir in (
+        ("tokenizer_bpe", tok_bpe_dir if tok_bpe_dir is not None else out_dir / "tokenizer_bpe"),
+        ("tokenizer_superbpe", tok_sp_dir if tok_sp_dir is not None else out_dir / "tokenizer_superbpe"),
+    ):
+        if src_dir.is_dir():
+            for fp in sorted(src_dir.iterdir()):
+                if fp.is_file():
+                    remote = f"{prefix}/{rel_sub}/{fp.name}" if prefix else f"{rel_sub}/{fp.name}"
+                    _add(fp, remote)
+
+    for val_rel in ("shards_bpe/val", "shards_superbpe/val"):
+        val_dir = out_dir / val_rel
+        if not val_dir.is_dir():
+            continue
+        for fp in sorted(val_dir.iterdir()):
+            if not fp.is_file():
+                continue
+            upload_fp = fp
+            if compress_zstd and (fp.name.endswith(".bin") or fp.name.endswith(".documents.u64")):
+                zst_path = fp.with_name(f"{fp.name}.zst")
+                if not zst_path.is_file():
+                    compress_file_zstd(fp, zst_path, level=int(zstd_level))
+                upload_fp = zst_path
+            elif compress_zstd and fp.name.endswith(".zst"):
+                upload_fp = fp
+            remote = f"{prefix}/{val_rel}/{upload_fp.name}" if prefix else f"{val_rel}/{upload_fp.name}"
+            _add(upload_fp, remote)
+
+    if cursor_file is not None and cursor_file.is_file():
+        # Exact path read by qna_shard_writer.load_hf_resume_state(hf_repo, path_prefix=..., stage=...).
+        _add(cursor_file, default_remote_cursor_path(prefix, stage=stage))
+
+    return entries
+
+
 def _upload_metadata_files(
     *,
     repo_id: str,
     path_prefix: str,
     token: str | None,
     private: bool,
-    files: Sequence[Path],
+    files: Sequence[Path] = (),
+    entries: Sequence[tuple[Path, str]] | None = None,
 ) -> None:
     from huggingface_hub import HfApi
 
-    existing = [fp for fp in files if fp.is_file()]
-    total_bytes = sum(fp.stat().st_size for fp in existing)
+    upload_pairs: list[tuple[Path, str]]
+    if entries is not None:
+        upload_pairs = [(Path(lp), rp) for lp, rp in entries if Path(lp).is_file()]
+    else:
+        upload_pairs = [
+            (fp, f"{path_prefix.rstrip('/')}/{fp.name}") for fp in files if fp.is_file()
+        ]
+    total_bytes = sum(lp.stat().st_size for lp, _ in upload_pairs)
     total_mb = total_bytes / (1024.0 * 1024.0)
     t0 = time.monotonic()
     log_stage(
         "UPLOAD",
-        f"START repo={repo_id} prefix={path_prefix} private={private} files={len(existing)} size={total_mb:.2f}MB",
+        f"START repo={repo_id} prefix={path_prefix} private={private} files={len(upload_pairs)} size={total_mb:.2f}MB",
     )
     api = HfApi(token=token)
     api.create_repo(repo_id=repo_id, repo_type="dataset", private=private, exist_ok=True)
-    for fp in existing:
+    for lp, remote_path in upload_pairs:
         ft0 = time.monotonic()
-        fmb = fp.stat().st_size / (1024.0 * 1024.0)
+        fmb = lp.stat().st_size / (1024.0 * 1024.0)
         api.upload_file(
-            path_or_fileobj=str(fp),
-            path_in_repo=f"{path_prefix.rstrip('/')}/{fp.name}",
+            path_or_fileobj=str(lp),
+            path_in_repo=remote_path,
             repo_id=repo_id,
             repo_type="dataset",
             token=token,
-            commit_message=f"upload {fp.name}",
+            commit_message=f"upload {remote_path}",
         )
         felapsed = max(1e-6, time.monotonic() - ft0)
         log_stage(
             "UPLOAD",
-            f"uploaded file={fp.name} size={fmb:.2f}MB elapsed_s={felapsed:.2f} rate={fmb / felapsed:.2f}MB/s",
+            f"uploaded path={remote_path} size={fmb:.2f}MB elapsed_s={felapsed:.2f} rate={fmb / felapsed:.2f}MB/s",
         )
     elapsed = max(1e-6, time.monotonic() - t0)
     log_stage(
         "UPLOAD",
-        f"END repo={repo_id} files={len(existing)} size={total_mb:.2f}MB elapsed_s={elapsed:.2f} rate={total_mb / elapsed:.2f}MB/s",
+        f"END repo={repo_id} files={len(upload_pairs)} size={total_mb:.2f}MB elapsed_s={elapsed:.2f} rate={total_mb / elapsed:.2f}MB/s",
     )
 
 
@@ -1965,23 +2034,39 @@ def main(argv: list[str] | None = None) -> int:
             total_elapsed = time.monotonic() - run_t0
             peak_rss = get_peak_rss_mb()
             rss_str = f"{peak_rss:.1f}MB" if peak_rss is not None else "n/a"
+            artifact_groups = {
+                "meta": [fp.name for fp in meta_artifacts],
+                "tokenizer_bpe": (out_dir / "tokenizer_bpe").is_dir(),
+                "tokenizer_superbpe": (out_dir / "tokenizer_superbpe").is_dir(),
+                "shards_bpe_val": (out_dir / "shards_bpe" / "val").is_dir(),
+                "shards_superbpe_val": (out_dir / "shards_superbpe" / "val").is_dir(),
+                "remote_cursor": default_remote_cursor_path(path_prefix, stage=stage),
+            }
             log_stage(
                 "SUMMARY",
                 f"stage={stage} total_elapsed_s={total_elapsed:.2f} peak_rss={rss_str} "
                 f"kept={stats.kept}/{stats.seen} total_tokens_packed={total_tokens_packed} "
                 f"val_bytes_match={val_bytes_match_summary} "
-                f"artifacts={[fp.name for fp in meta_artifacts]} log_file={log_file_path}",
+                f"artifacts={artifact_groups} log_file={log_file_path}",
             )
 
         if upload_enabled and hf_repo:
             flush_and_close_file_handler()
-            upload_list = [*meta_artifacts, log_file_path]
+            upload_entries = _collect_final_upload_entries(
+                out_dir=out_dir,
+                path_prefix=path_prefix,
+                meta_files=[*meta_artifacts, log_file_path],
+                cursor_file=cursor_file,
+                stage=stage,
+                compress_zstd=bool(pack_cfg["compress_zstd"]),
+                zstd_level=int(pack_cfg.get("zstd_level", 3)),
+            )
             _upload_metadata_files(
                 repo_id=hf_repo,
                 path_prefix=path_prefix,
                 token=hf_token,
                 private=private,
-                files=upload_list,
+                entries=upload_entries,
             )
 
         return 0
