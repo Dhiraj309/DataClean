@@ -64,7 +64,7 @@ packing:
   dtype: uint16
   shard_tokens: 100000000
   compress_zstd: true
-  flush_every_shards: 8
+  flush_every_shards: 2
   flush_interval_seconds: 300
 
 upload:

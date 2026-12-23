@@ -753,6 +753,141 @@ def test_superbpe_exact_vocab_size_with_stage2_slack() -> None:
         assert tok.decode(tok.encode(sample, add_special_tokens=False), skip_special_tokens=False) == sample
 
 
+def test_mid_run_hf_resume_skips_retrain_and_appends_shard_00001(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from qna_superbpe import build_qna_bpe_tokenizer
+
+    # 1. Seed a fake "HF repo" directory containing pre_train_ready artifacts + shard 00000 cursor.
+    fake_hf = tmp_path / "fake_hf"
+    prefix = "nano_1b"
+    docs = nano_prepare_data._generate_synthetic_docs(80, seed=17, prefix="resume")
+    bpe_src = fake_hf / prefix / "tokenizer_bpe"
+    sp_src = fake_hf / prefix / "tokenizer_superbpe"
+    build_qna_bpe_tokenizer(docs, vocab_size=1024, min_frequency=2, output_dir=bpe_src)
+    build_qna_superbpe_tokenizer(docs, vocab_size=1024, stage1_ratio=0.90, min_frequency=2, seed=42, output_dir=sp_src)
+
+    vm_path = fake_hf / prefix / "val_meta.json"
+    vm_path.parent.mkdir(parents=True, exist_ok=True)
+    vm_path.write_text(
+        json.dumps(
+            {
+                "val_doc_count": 16,
+                "val_utf8_bytes": 8583,
+                "val_raw_sha1": "abc123",
+                "bpe_val_bytes": 8583,
+                "superbpe_val_bytes": 8583,
+                "bpe_val_tokens": 3990,
+                "superbpe_val_tokens": 3900,
+                "val_bytes_match": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    for arm in ("shards_bpe/val", "shards_superbpe/val"):
+        vp = fake_hf / prefix / arm
+        vp.mkdir(parents=True, exist_ok=True)
+        (vp / "val_00000.manifest.json").write_text('{"shard_id": "val_00000"}', encoding="utf-8")
+
+    # Seed per-arm cursor as if shard 00000 (1000 tokens) was already committed.
+    saved_cursors = {"fineweb_edu": {"exhausted": False, "file_idx": 0, "row_group": 2, "row_offset": 15, "tokens_emitted": 1000}}
+    state_dir = fake_hf / "_state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    for arm in ("shards_bpe", "shards_superbpe"):
+        cur_p = state_dir / f"{prefix}_{arm}_train_cursor.json"
+        cur_p.write_text(
+            json.dumps(
+                {
+                    "stage": "ablation",
+                    "next_shard_index": 1,
+                    "total_tokens": 1000,
+                    "total_documents": 10,
+                    "cursors": saved_cursors,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    class _FakeHfApi:
+        def __init__(self, token=None) -> None:
+            pass
+
+        def list_repo_files(self, *, repo_id: str, repo_type: str = "dataset") -> list[str]:
+            return sorted(
+                str(p.relative_to(fake_hf))
+                for p in fake_hf.rglob("*")
+                if p.is_file()
+            )
+
+    def _fake_download(*, repo_id: str, filename: str, repo_type: str = "dataset", token=None, **kw) -> str:
+        return str(fake_hf / filename)
+
+    # Ensure resume helper downloads locked tokenizers/val_meta and restores shard_index=1 & cursors.
+    fresh_out = tmp_path / "fresh_vm_out"
+    resumed = nano_prepare_data._try_resume_pretrain_checkpoint_from_hf(
+        hf_repo="Dhiraj45/nano-ablation-1b",
+        path_prefix=prefix,
+        stage="ablation",
+        hf_token=None,
+        out_dir=fresh_out,
+        want_bpe=True,
+        want_sp=True,
+        hf_api=_FakeHfApi(),
+        download_fn=_fake_download,
+    )
+    assert resumed is not None and resumed["resumed"] is True
+    assert resumed["val_meta"]["val_bytes_match"] is True
+    assert resumed["cursors"] == saved_cursors
+    for arm in ("shards_bpe", "shards_superbpe"):
+        assert resumed["arm_states"][arm]["next_shard_index"] == 1
+        assert resumed["arm_states"][arm]["total_tokens"] == 1000
+    assert (fresh_out / "tokenizer_bpe" / "tokenizer.json").is_file()
+    assert (fresh_out / "tokenizer_superbpe" / "tokenizer.json").is_file()
+
+    # Now verify _IncrementalShardArm starts at train_00001 and NEVER writes train_00000.
+    sp_tok = nano_prepare_data._load_saved_tokenizer(fresh_out / "tokenizer_superbpe", expected_vocab_size=1024)
+    arm_out = fresh_out / "shards_superbpe" / "train"
+    arm_obj = nano_prepare_data._IncrementalShardArm(
+        arm_name="shards_superbpe",
+        tok_dir=fresh_out / "tokenizer_superbpe",
+        vocab_size=len(sp_tok),
+        eos_id=int(sp_tok.eos_token_id),
+        output_dir=arm_out,
+        token_dtype="uint16",
+        shard_tokens=50000,
+        target_tokens=3000,
+        stage="ablation",
+        workers=1,
+        batch_size=64,
+        compress_zstd=False,
+        zstd_level=3,
+        flush_every_shards=1,
+        flush_interval_seconds=300.0,
+        cursor_file=fresh_out / "ablation_cursor.json",
+        cursor_map=dict(resumed["cursors"]),
+        stats=FilterStats(),
+        hf_repo=None,
+        hf_path_prefix=f"{prefix}/shards_superbpe/train",
+        hf_token=None,
+        hf_private=True,
+        uploader=None,
+        start_shard_index=resumed["arm_states"]["shards_superbpe"]["next_shard_index"],
+        initial_tokens=resumed["arm_states"]["shards_superbpe"]["total_tokens"],
+        initial_documents=resumed["arm_states"]["shards_superbpe"]["total_documents"],
+    )
+    summaries = nano_prepare_data._pack_train_arms_streaming(
+        doc_stream=nano_prepare_data._generate_synthetic_docs(80, seed=55, prefix="postcrash"),
+        arms=[arm_obj],
+        chunk_docs=64,
+        log_interval_seconds=60.0,
+    )
+    assert not (arm_out / "train_00000.manifest.json").exists()
+    assert (arm_out / "train_00001.manifest.json").is_file()
+    assert summaries["shards_superbpe"].total_tokens >= 3000
+    assert summaries["shards_superbpe"].next_shard_index == 2
+
+
+
 
 
 

@@ -1102,9 +1102,10 @@ def _build_upload_kwargs(
     total_documents: int,
     seen_documents: int,
     cursors: Mapping[str, Mapping[str, Any]],
+    committed_shards: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build exact kwargs accepted by ``qna_shard_writer.upload_and_prune_shard_batch``."""
-    return {
+    payload: dict[str, Any] = {
         "manifest_paths": list(manifest_paths),
         "hf_upload_repo": hf_upload_repo,
         "hf_path_prefix": hf_path_prefix,
@@ -1121,6 +1122,163 @@ def _build_upload_kwargs(
         "total_documents": int(total_documents),
         "seen_documents": int(seen_documents),
         "cursors": {k: dict(v) for k, v in cursors.items()},
+    }
+    if committed_shards is not None:
+        payload["committed_shards"] = list(committed_shards)
+    return payload
+
+
+def _try_resume_pretrain_checkpoint_from_hf(
+    *,
+    hf_repo: str,
+    path_prefix: str,
+    stage: str,
+    hf_token: str | None,
+    out_dir: Path,
+    want_bpe: bool,
+    want_sp: bool,
+    hf_api: Any = None,
+    download_fn: Any = None,
+) -> dict[str, Any] | None:
+    """Check HF for an existing pre_train_ready checkpoint and per-arm train cursors.
+
+    When found, downloads the locked tokenizers, ``val_meta.json``, and ``shards_*/val/``
+    metadata into ``out_dir`` so post-crash runs skip tokenizer retraining and reuse
+    identical token IDs and validation splits.
+    """
+    from huggingface_hub import HfApi, hf_hub_download
+
+    api = hf_api if hf_api is not None else HfApi(token=hf_token)
+    dl = download_fn if download_fn is not None else hf_hub_download
+    prefix = path_prefix.strip("/")
+    repo_files = set(api.list_repo_files(repo_id=hf_repo, repo_type="dataset"))
+
+    def _p(rel: str) -> str:
+        return f"{prefix}/{rel}" if prefix else rel
+
+    # Require locked tokenizers + val_meta (when both arms exist) before skipping training.
+    required: list[str] = []
+    if want_bpe:
+        required.append(_p("tokenizer_bpe/tokenizer.json"))
+    if want_sp:
+        required.append(_p("tokenizer_superbpe/tokenizer.json"))
+    if want_bpe and want_sp:
+        required.append(_p("val_meta.json"))
+    if not required or not all(r in repo_files for r in required):
+        return None
+
+    def _fetch_into(remote_path: str, local_path: Path) -> None:
+        local_path.parent.mkdir(parents=True, exist_ok=True)
+        cached = dl(
+            repo_id=hf_repo,
+            filename=remote_path,
+            repo_type="dataset",
+            token=hf_token,
+        )
+        cached_p = Path(cached)
+        if cached_p.resolve() != local_path.resolve():
+            local_path.write_bytes(cached_p.read_bytes())
+
+    # Download locked tokenizers, val_meta.json, and val/ manifests.
+    for sub in ("tokenizer_bpe", "tokenizer_superbpe"):
+        if (sub == "tokenizer_bpe" and not want_bpe) or (sub == "tokenizer_superbpe" and not want_sp):
+            continue
+        sub_prefix = _p(sub) + "/"
+        for rf in sorted(f for f in repo_files if f.startswith(sub_prefix)):
+            _fetch_into(rf, out_dir / sub / rf[len(sub_prefix):])
+
+    val_meta: dict[str, Any] | None = None
+    vm_remote = _p("val_meta.json")
+    if vm_remote in repo_files:
+        vm_local = out_dir / "val_meta.json"
+        _fetch_into(vm_remote, vm_local)
+        val_meta = json.loads(vm_local.read_text(encoding="utf-8"))
+
+    for val_rel in ("shards_bpe/val", "shards_superbpe/val"):
+        if (val_rel.startswith("shards_bpe") and not want_bpe) or (val_rel.startswith("shards_superbpe") and not want_sp):
+            continue
+        vp = _p(val_rel) + "/"
+        for rf in sorted(f for f in repo_files if f.startswith(vp)):
+            _fetch_into(rf, out_dir / val_rel / rf[len(vp):])
+
+    def _load_cursor_for_prefix(pref: str) -> dict[str, Any]:
+        rc_path = default_remote_cursor_path(pref, stage=stage)
+        if download_fn is not None:
+            if rc_path not in repo_files:
+                return {}
+            cached = dl(repo_id=hf_repo, filename=rc_path, repo_type="dataset", token=hf_token)
+            payload = json.loads(Path(cached).read_text(encoding="utf-8"))
+            return {
+                "next_shard_index": int(payload.get("next_shard_index", 0)),
+                "total_tokens": int(payload.get("total_tokens", 0)),
+                "total_documents": int(payload.get("total_documents", 0)),
+                "cursors": dict(payload.get("cursors") or {}),
+                "committed_shards": list(payload.get("committed_shards") or []),
+                "remote_cursor_path": rc_path,
+            }
+        return load_hf_resume_state(
+            hf_repo,
+            path_prefix=pref,
+            stage=stage,
+            hf_token=hf_token,
+            hf_api=api,
+        )
+
+    # Load final top-level cursor as baseline fallback.
+    final_state: dict[str, Any] = {}
+    try:
+        final_state = _load_cursor_for_prefix(prefix)
+    except TypeError:
+        raise
+    except Exception:
+        final_state = {}
+
+    arm_names: list[str] = []
+    if want_bpe and stage == "ablation":
+        arm_names.append("shards_bpe")
+    if want_sp:
+        arm_names.append("shards_superbpe")
+
+    arm_states: dict[str, dict[str, Any]] = {}
+    merged_cursors: dict[str, dict[str, Any]] = dict(final_state.get("cursors") or {})
+    best_tok_seen = -1
+
+    for arm_name in arm_names:
+        arm_prefix = _p(f"{arm_name}/train")
+        arm_state: dict[str, Any] = {}
+        try:
+            arm_state = _load_cursor_for_prefix(arm_prefix)
+        except TypeError:
+            raise
+        except Exception:
+            arm_state = {}
+
+        # Prefer whichever cursor is further ahead (higher next_shard_index or total_tokens).
+        chosen = arm_state
+        if int(final_state.get("next_shard_index", 0)) > int(arm_state.get("next_shard_index", 0)):
+            chosen = final_state
+        a_next = int(chosen.get("next_shard_index", 0))
+        a_tok = int(chosen.get("total_tokens", 0))
+        a_docs = int(chosen.get("total_documents", 0))
+        a_cursors = dict(chosen.get("cursors") or final_state.get("cursors") or {})
+        a_committed = list(chosen.get("committed_shards") or [])
+        arm_states[arm_name] = {
+            "next_shard_index": a_next,
+            "total_tokens": a_tok,
+            "total_documents": a_docs,
+            "cursors": a_cursors,
+            "committed_shards": a_committed,
+            "remote_cursor_path": chosen.get("remote_cursor_path") or default_remote_cursor_path(arm_prefix, stage=stage),
+        }
+        if a_cursors and a_tok >= best_tok_seen:
+            best_tok_seen = a_tok
+            merged_cursors = dict(a_cursors)
+
+    return {
+        "resumed": True,
+        "val_meta": val_meta,
+        "arm_states": arm_states,
+        "cursors": merged_cursors,
     }
 
 
@@ -1337,6 +1495,10 @@ class _IncrementalShardArm:
         hf_token: str | None,
         hf_private: bool,
         uploader: AsyncShardBatchUploader | None,
+        start_shard_index: int = 0,
+        initial_tokens: int = 0,
+        initial_documents: int = 0,
+        committed_shards: list[dict[str, Any]] | None = None,
     ) -> None:
         self.arm_name = arm_name
         self.tok_dir = tok_dir
@@ -1363,14 +1525,17 @@ class _IncrementalShardArm:
         self.hf_private = hf_private
         self.uploader = uploader
 
-        self.total_tokens = 0
-        self.total_documents = 0
-        self.shard_index = 0
+        self.total_tokens = int(initial_tokens)
+        self.total_documents = int(initial_documents)
+        self.shard_index = int(start_shard_index)
         self.manifest_paths: list[Path] = []
+        self._committed_shards: list[dict[str, Any]] = list(committed_shards or [])
         self._buf_docs: list[list[int]] = []
         self._buf_tokens = 0
         self._pending_manifests: list[Path] = []
         self._last_flush_ts = time.monotonic()
+        self._last_logged_committed = self.uploader.stats()[1] if self.uploader is not None else 0
+        self._inflight_batches: list[tuple[int, int, str]] = []
 
     @property
     def done(self) -> bool:
@@ -1420,6 +1585,7 @@ class _IncrementalShardArm:
             f"arm={self.arm_name} batch_ready next_shard={self.shard_index} "
             f"batch_shards={len(batch)} total_tokens={self.total_tokens}/{self.target_tokens}",
         )
+        self._drain_completed_upload_logs()
         if self.uploader is not None and self.hf_repo:
             kw = _build_upload_kwargs(
                 manifest_paths=batch,
@@ -1436,12 +1602,33 @@ class _IncrementalShardArm:
                 total_documents=self.total_documents,
                 seen_documents=self.stats.seen,
                 cursors=self.cursor_map,
+                committed_shards=self._committed_shards,
             )
+            remote_cur = kw["remote_cursor_path"]
             log_stage(
                 "UPLOAD",
-                f"queued batch arm={self.arm_name} shards={len(batch)} repo={self.hf_repo} prefix={self.hf_path_prefix}",
+                f"queued batch arm={self.arm_name} shards={len(batch)} total_tokens={self.total_tokens} "
+                f"repo={self.hf_repo} prefix={self.hf_path_prefix} cursor={remote_cur}",
             )
             self.uploader.submit(**kw)
+            self._inflight_batches.append((len(batch), self.total_tokens, str(remote_cur)))
+
+    def _drain_completed_upload_logs(self) -> None:
+        if self.uploader is None:
+            return
+        _, committed = self.uploader.stats()
+        delta = committed - self._last_logged_committed
+        if delta <= 0:
+            return
+        self._last_logged_committed = committed
+        while self._inflight_batches and delta >= self._inflight_batches[0][0]:
+            b_shards, b_tok, b_cur = self._inflight_batches.pop(0)
+            delta -= b_shards
+            log_stage(
+                "UPLOAD",
+                f"batch_uploaded arm={self.arm_name} shards={b_shards} "
+                f"total_tokens={b_tok} cursor={b_cur}",
+            )
 
     def feed_encoded_docs(self, encoded_docs: Sequence[list[int]]) -> None:
         for ids in encoded_docs:
@@ -1663,70 +1850,113 @@ def main(argv: list[str] | None = None) -> int:
 
         if stage in {"tokenizer_sweep", "ablation", "pretrain"}:
             load_from = tok_cfg.get("load_from")
-            with stage_scope(
-                "SCRUB",
-                f"val_max_docs={val_cfg['max_docs']} tok_train_docs={0 if load_from else tok_cfg['train_docs']}",
-            ):
-                val_candidates = _sample_and_clean_pretrain_docs(
-                    mix_specs=sources_cfg,
-                    max_docs=int(val_cfg["max_docs"]),
-                    scrubber_cfg=scrubber_cfg,
-                    hf_token=hf_token,
-                    prefetch_root=prefetch_root,
-                    stats=stats,
-                    exact_dedup=exact_dedup,
-                    minhash_dedup=minhash_dedup,
-                    decontam=None,
-                    cursor_map=cursor_map,
-                    synthetic_smoke=args.synthetic_smoke,
-                    seed=seed + 7,
-                    synthetic_prefix="val",
-                    batch_size=batch_size,
-                    log_interval_seconds=log_interval,
-                )
-                val_docs: list[str] = []
-                val_bytes_acc = 0
-                target_val_bytes = int(val_cfg["target_bytes"])
-                for d in val_candidates:
-                    db = len(d.encode("utf-8"))
-                    if val_docs and (val_bytes_acc + db) > target_val_bytes:
-                        break
-                    val_docs.append(d)
-                    val_bytes_acc += db
+            want_bpe = "bpe" in list(tok_cfg["variants"])
+            want_sp = any(v == "superbpe" or v.startswith("superbpe_") for v in list(tok_cfg["variants"]))
+            resumed_from_hf = False
+            pre_train_uploaded = False
+            resumed_arm_states: dict[str, dict[str, Any]] = {}
 
-                decontam = (
-                    Decontaminator(
-                        eval_texts=val_docs,
-                        eval_jsonl=eval_jsonl,
-                        ngram_size=13,
+            if stage in {"ablation", "pretrain"} and upload_enabled and hf_repo:
+                try:
+                    hf_ckpt = _try_resume_pretrain_checkpoint_from_hf(
+                        hf_repo=hf_repo,
+                        path_prefix=path_prefix,
+                        stage=stage,
+                        hf_token=hf_token,
+                        out_dir=out_dir,
+                        want_bpe=want_bpe,
+                        want_sp=want_sp,
                     )
-                    if decontam_enabled
-                    else None
-                )
+                except TypeError:
+                    raise
+                except Exception as exc:
+                    log_stage("RESUME", f"HF pre_train_ready check failed ({exc}); starting fresh.")
+                    hf_ckpt = None
+                if hf_ckpt and hf_ckpt.get("resumed"):
+                    resumed_from_hf = True
+                    resumed_arm_states = dict(hf_ckpt.get("arm_states") or {})
+                    if hf_ckpt.get("cursors"):
+                        cursor_map = dict(hf_ckpt["cursors"])
+                    vm = hf_ckpt.get("val_meta")
+                    if vm is not None:
+                        val_bytes_match_summary = bool(vm.get("val_bytes_match"))
+                        meta_artifacts.append(out_dir / "val_meta.json")
+                    log_stage(
+                        "RESUME",
+                        f"Loaded pre_train_ready checkpoint from hf_repo={hf_repo} prefix={path_prefix} "
+                        f"val_bytes_match={val_bytes_match_summary} arms={list(resumed_arm_states.keys())}",
+                    )
 
-                tok_train_docs: list[str] = []
-                if not load_from:
-                    tok_train_docs = _sample_and_clean_pretrain_docs(
+            val_docs: list[str] = []
+            val_bytes_acc = 0
+            tok_train_docs: list[str] = []
+            decontam: Decontaminator | None = None
+
+            if not resumed_from_hf:
+                with stage_scope(
+                    "SCRUB",
+                    f"val_max_docs={val_cfg['max_docs']} tok_train_docs={0 if load_from else tok_cfg['train_docs']}",
+                ):
+                    val_candidates = _sample_and_clean_pretrain_docs(
                         mix_specs=sources_cfg,
-                        max_docs=int(tok_cfg["train_docs"]),
+                        max_docs=int(val_cfg["max_docs"]),
                         scrubber_cfg=scrubber_cfg,
                         hf_token=hf_token,
                         prefetch_root=prefetch_root,
                         stats=stats,
                         exact_dedup=exact_dedup,
                         minhash_dedup=minhash_dedup,
-                        decontam=decontam,
+                        decontam=None,
                         cursor_map=cursor_map,
                         synthetic_smoke=args.synthetic_smoke,
-                        seed=seed + 19,
+                        seed=seed + 7,
+                        synthetic_prefix="val",
                         batch_size=batch_size,
                         log_interval_seconds=log_interval,
                     )
-                log_stage(
-                    "SCRUB",
-                    f"val_docs={len(val_docs)} val_bytes={val_bytes_acc} tok_train_docs={len(tok_train_docs)} "
-                    + _format_scrub_summary(stats, exact_dedup=exact_dedup, minhash_dedup=minhash_dedup),
-                )
+                    val_docs: list[str] = []
+                    val_bytes_acc = 0
+                    target_val_bytes = int(val_cfg["target_bytes"])
+                    for d in val_candidates:
+                        db = len(d.encode("utf-8"))
+                        if val_docs and (val_bytes_acc + db) > target_val_bytes:
+                            break
+                        val_docs.append(d)
+                        val_bytes_acc += db
+
+                    decontam = (
+                        Decontaminator(
+                            eval_texts=val_docs,
+                            eval_jsonl=eval_jsonl,
+                            ngram_size=13,
+                        )
+                        if decontam_enabled
+                        else None
+                    )
+
+                    tok_train_docs: list[str] = []
+                    if not load_from:
+                        tok_train_docs = _sample_and_clean_pretrain_docs(
+                            mix_specs=sources_cfg,
+                            max_docs=int(tok_cfg["train_docs"]),
+                            scrubber_cfg=scrubber_cfg,
+                            hf_token=hf_token,
+                            prefetch_root=prefetch_root,
+                            stats=stats,
+                            exact_dedup=exact_dedup,
+                            minhash_dedup=minhash_dedup,
+                            decontam=decontam,
+                            cursor_map=cursor_map,
+                            synthetic_smoke=args.synthetic_smoke,
+                            seed=seed + 19,
+                            batch_size=batch_size,
+                            log_interval_seconds=log_interval,
+                        )
+                    log_stage(
+                        "SCRUB",
+                        f"val_docs={len(val_docs)} val_bytes={val_bytes_acc} tok_train_docs={len(tok_train_docs)} "
+                        + _format_scrub_summary(stats, exact_dedup=exact_dedup, minhash_dedup=minhash_dedup),
+                    )
 
             vocab_size = int(tok_cfg["vocab_size"])
             stage1_ratio = float(tok_cfg["stage1_ratio"])
@@ -1757,8 +1987,13 @@ def main(argv: list[str] | None = None) -> int:
 
                 bpe_tok = None
                 sp_tok = None
-                with stage_scope("TOKENIZER", f"variants={variants} vocab_size={vocab_size} stage1_ratio={stage1_ratio} load_from={load_from}"):
-                    if load_from:
+                with stage_scope("TOKENIZER", f"variants={variants} vocab_size={vocab_size} stage1_ratio={stage1_ratio} load_from={load_from} resumed={resumed_from_hf}"):
+                    if resumed_from_hf:
+                        if want_bpe:
+                            bpe_tok = _load_saved_tokenizer(tok_bpe_dir, expected_vocab_size=vocab_size)
+                        if want_sp:
+                            sp_tok = _load_saved_tokenizer(tok_sp_dir, expected_vocab_size=vocab_size)
+                    elif load_from:
                         loaded_tok = _load_saved_tokenizer(load_from, expected_vocab_size=vocab_size)
                         loaded_dir = Path(load_from).expanduser().resolve()
                         if want_sp:
@@ -1804,102 +2039,120 @@ def main(argv: list[str] | None = None) -> int:
                 assert ref_tok is not None
                 eos_id = int(ref_tok.eos_token_id)
 
-                with stage_scope("VAL_PACK", f"val_docs={len(val_docs)} val_utf8_bytes={val_bytes_acc}"):
-                    if bpe_tok is not None and sp_tok is not None:
-                        val_meta = pack_validation_parity(
-                            val_docs,
-                            output_dir=out_dir,
-                            bpe_tok_dir=tok_bpe_dir,
-                            superbpe_tok_dir=tok_sp_dir,
-                            bpe_vocab_size=len(bpe_tok),
-                            superbpe_vocab_size=len(sp_tok),
-                            eos_id=eos_id,
-                            workers=workers,
+                if not resumed_from_hf:
+                    with stage_scope("VAL_PACK", f"val_docs={len(val_docs)} val_utf8_bytes={val_bytes_acc}"):
+                        if bpe_tok is not None and sp_tok is not None:
+                            val_meta = pack_validation_parity(
+                                val_docs,
+                                output_dir=out_dir,
+                                bpe_tok_dir=tok_bpe_dir,
+                                superbpe_tok_dir=tok_sp_dir,
+                                bpe_vocab_size=len(bpe_tok),
+                                superbpe_vocab_size=len(sp_tok),
+                                eos_id=eos_id,
+                                workers=workers,
+                            )
+                            val_bytes_match_summary = bool(val_meta["val_bytes_match"])
+                            meta_artifacts.append(out_dir / "val_meta.json")
+                            log_stage(
+                                "VAL_PACK",
+                                f"val_doc_count={val_meta['val_doc_count']} val_utf8_bytes={val_meta['val_utf8_bytes']} "
+                                f"val_raw_sha1={val_meta['val_raw_sha1'][:12]} "
+                                f"bpe_tok={val_meta['bpe_val_tokens']} bpe_bpt={val_meta['bpe_bytes_per_token']} "
+                                f"sp_tok={val_meta['superbpe_val_tokens']} sp_bpt={val_meta['superbpe_bytes_per_token']} "
+                                f"val_bytes_match={val_meta['val_bytes_match']}",
+                            )
+                        elif sp_tok is not None:
+                            sp_val_ids = _encode_docs_batched(val_docs, tokenizer_dir=tok_sp_dir, eos_id=eos_id, workers=workers)
+                            pack_token_documents_to_shards(
+                                sp_val_ids,
+                                out_dir / "shards_superbpe" / "val",
+                                vocab_size=len(sp_tok),
+                                token_dtype=str(pack_cfg["dtype"]),
+                                shard_prefix="val",
+                                shard_tokens=max(1, sum(len(x) for x in sp_val_ids) + 1),
+                                max_total_tokens=None,
+                                stage="val",
+                            )
+                    if upload_enabled and hf_repo:
+                        early_entries = _collect_final_upload_entries(
+                            out_dir=out_dir,
+                            path_prefix=path_prefix,
+                            meta_files=meta_artifacts,
+                            cursor_file=None,
+                            stage=stage,
+                            compress_zstd=bool(pack_cfg["compress_zstd"]),
+                            zstd_level=int(pack_cfg.get("zstd_level", 3)),
+                            tok_bpe_dir=tok_bpe_dir,
+                            tok_sp_dir=tok_sp_dir,
                         )
-                        val_bytes_match_summary = bool(val_meta["val_bytes_match"])
-                        meta_artifacts.append(out_dir / "val_meta.json")
+                        early_mb = sum(lp.stat().st_size for lp, _ in early_entries) / (1024.0 * 1024.0)
                         log_stage(
-                            "VAL_PACK",
-                            f"val_doc_count={val_meta['val_doc_count']} val_utf8_bytes={val_meta['val_utf8_bytes']} "
-                            f"val_raw_sha1={val_meta['val_raw_sha1'][:12]} "
-                            f"bpe_tok={val_meta['bpe_val_tokens']} bpe_bpt={val_meta['bpe_bytes_per_token']} "
-                            f"sp_tok={val_meta['superbpe_val_tokens']} sp_bpt={val_meta['superbpe_bytes_per_token']} "
-                            f"val_bytes_match={val_meta['val_bytes_match']}",
+                            "UPLOAD",
+                            f"checkpoint=pre_train_ready repo={hf_repo} prefix={path_prefix} "
+                            f"files={len(early_entries)} size={early_mb:.2f}MB",
                         )
-                    elif sp_tok is not None:
-                        sp_val_ids = _encode_docs_batched(val_docs, tokenizer_dir=tok_sp_dir, eos_id=eos_id, workers=workers)
-                        pack_token_documents_to_shards(
-                            sp_val_ids,
-                            out_dir / "shards_superbpe" / "val",
-                            vocab_size=len(sp_tok),
-                            token_dtype=str(pack_cfg["dtype"]),
-                            shard_prefix="val",
-                            shard_tokens=max(1, sum(len(x) for x in sp_val_ids) + 1),
-                            max_total_tokens=None,
-                            stage="val",
+                        _upload_metadata_files(
+                            repo_id=hf_repo,
+                            path_prefix=path_prefix,
+                            token=hf_token,
+                            private=private,
+                            entries=early_entries,
                         )
+                        pre_train_uploaded = True
 
                 uploader: AsyncShardBatchUploader | None = None
                 if upload_enabled:
                     uploader = AsyncShardBatchUploader(maxsize=1)
 
                 arms: list[_IncrementalShardArm] = []
+
+                def _make_arm(arm_name: str, tok_dir_p: Path, v_size: int) -> _IncrementalShardArm:
+                    st = resumed_arm_states.get(arm_name, {})
+                    a_next = int(st.get("next_shard_index", 0))
+                    a_tok = int(st.get("total_tokens", 0))
+                    a_docs = int(st.get("total_documents", 0))
+                    a_committed = list(st.get("committed_shards") or [])
+                    if resumed_from_hf or a_next > 0 or a_tok > 0:
+                        log_stage(
+                            "RESUME",
+                            f"arm={arm_name} next_shard={a_next} total_tokens={a_tok} "
+                            f"cursors={st.get('cursors') or cursor_map}",
+                        )
+                    return _IncrementalShardArm(
+                        arm_name=arm_name,
+                        tok_dir=tok_dir_p,
+                        vocab_size=v_size,
+                        eos_id=eos_id,
+                        output_dir=out_dir / arm_name / "train",
+                        token_dtype=str(pack_cfg["dtype"]),
+                        shard_tokens=int(pack_cfg["shard_tokens"]),
+                        target_tokens=target_tokens,
+                        stage=stage,
+                        workers=workers,
+                        batch_size=batch_size,
+                        compress_zstd=bool(pack_cfg["compress_zstd"]),
+                        zstd_level=int(pack_cfg.get("zstd_level", 3)),
+                        flush_every_shards=int(pack_cfg["flush_every_shards"]),
+                        flush_interval_seconds=float(pack_cfg["flush_interval_seconds"]),
+                        cursor_file=cursor_file,
+                        cursor_map=cursor_map,
+                        stats=stats,
+                        hf_repo=hf_repo,
+                        hf_path_prefix=f"{path_prefix}/{arm_name}/train",
+                        hf_token=hf_token,
+                        hf_private=private,
+                        uploader=uploader,
+                        start_shard_index=a_next,
+                        initial_tokens=a_tok,
+                        initial_documents=a_docs,
+                        committed_shards=a_committed,
+                    )
+
                 if bpe_tok is not None and stage == "ablation":
-                    arms.append(
-                        _IncrementalShardArm(
-                            arm_name="shards_bpe",
-                            tok_dir=tok_bpe_dir,
-                            vocab_size=len(bpe_tok),
-                            eos_id=eos_id,
-                            output_dir=out_dir / "shards_bpe" / "train",
-                            token_dtype=str(pack_cfg["dtype"]),
-                            shard_tokens=int(pack_cfg["shard_tokens"]),
-                            target_tokens=target_tokens,
-                            stage=stage,
-                            workers=workers,
-                            batch_size=batch_size,
-                            compress_zstd=bool(pack_cfg["compress_zstd"]),
-                            zstd_level=int(pack_cfg.get("zstd_level", 3)),
-                            flush_every_shards=int(pack_cfg["flush_every_shards"]),
-                            flush_interval_seconds=float(pack_cfg["flush_interval_seconds"]),
-                            cursor_file=cursor_file,
-                            cursor_map=cursor_map,
-                            stats=stats,
-                            hf_repo=hf_repo,
-                            hf_path_prefix=f"{path_prefix}/shards_bpe/train",
-                            hf_token=hf_token,
-                            hf_private=private,
-                            uploader=uploader,
-                        )
-                    )
+                    arms.append(_make_arm("shards_bpe", tok_bpe_dir, len(bpe_tok)))
                 if sp_tok is not None:
-                    arms.append(
-                        _IncrementalShardArm(
-                            arm_name="shards_superbpe",
-                            tok_dir=tok_sp_dir,
-                            vocab_size=len(sp_tok),
-                            eos_id=eos_id,
-                            output_dir=out_dir / "shards_superbpe" / "train",
-                            token_dtype=str(pack_cfg["dtype"]),
-                            shard_tokens=int(pack_cfg["shard_tokens"]),
-                            target_tokens=target_tokens,
-                            stage=stage,
-                            workers=workers,
-                            batch_size=batch_size,
-                            compress_zstd=bool(pack_cfg["compress_zstd"]),
-                            zstd_level=int(pack_cfg.get("zstd_level", 3)),
-                            flush_every_shards=int(pack_cfg["flush_every_shards"]),
-                            flush_interval_seconds=float(pack_cfg["flush_interval_seconds"]),
-                            cursor_file=cursor_file,
-                            cursor_map=cursor_map,
-                            stats=stats,
-                            hf_repo=hf_repo,
-                            hf_path_prefix=f"{path_prefix}/shards_superbpe/train",
-                            hf_token=hf_token,
-                            hf_private=private,
-                            uploader=uploader,
-                        )
-                    )
+                    arms.append(_make_arm("shards_superbpe", tok_sp_dir, len(sp_tok)))
 
                 with stage_scope("TRAIN_PACK", f"target_tokens={target_tokens} shard_tokens={pack_cfg['shard_tokens']} dtype={pack_cfg['dtype']} arms={[a.arm_name for a in arms]}"):
                     chunk_docs = max(128, min(4096, batch_size * 4))
@@ -1932,6 +2185,8 @@ def main(argv: list[str] | None = None) -> int:
 
                 if uploader is not None:
                     uploader.close()
+                    for arm in arms:
+                        arm._drain_completed_upload_logs()
 
         elif stage == "midtrain":
             with stage_scope("TRAIN_PACK", "stage=midtrain"):
@@ -2052,15 +2307,29 @@ def main(argv: list[str] | None = None) -> int:
 
         if upload_enabled and hf_repo:
             flush_and_close_file_handler()
-            upload_entries = _collect_final_upload_entries(
-                out_dir=out_dir,
-                path_prefix=path_prefix,
-                meta_files=[*meta_artifacts, log_file_path],
-                cursor_file=cursor_file,
-                stage=stage,
-                compress_zstd=bool(pack_cfg["compress_zstd"]),
-                zstd_level=int(pack_cfg.get("zstd_level", 3)),
+            skip_static = (
+                stage in {"ablation", "pretrain"}
+                and (locals().get("pre_train_uploaded", False) or locals().get("resumed_from_hf", False))
             )
+            if skip_static:
+                prefix_s = path_prefix.strip("/")
+                final_entries: list[tuple[Path, str]] = [
+                    (filter_stats_path, f"{prefix_s}/{filter_stats_path.name}" if prefix_s else filter_stats_path.name),
+                    (log_file_path, f"{prefix_s}/{log_file_path.name}" if prefix_s else log_file_path.name),
+                ]
+                if cursor_file.is_file():
+                    final_entries.append((cursor_file, default_remote_cursor_path(prefix_s, stage=stage)))
+                upload_entries = final_entries
+            else:
+                upload_entries = _collect_final_upload_entries(
+                    out_dir=out_dir,
+                    path_prefix=path_prefix,
+                    meta_files=[*meta_artifacts, log_file_path],
+                    cursor_file=cursor_file,
+                    stage=stage,
+                    compress_zstd=bool(pack_cfg["compress_zstd"]),
+                    zstd_level=int(pack_cfg.get("zstd_level", 3)),
+                )
             _upload_metadata_files(
                 repo_id=hf_repo,
                 path_prefix=path_prefix,

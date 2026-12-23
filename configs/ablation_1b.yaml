@@ -45,7 +45,7 @@ scrubber:
 
 dedup:
   exact_hash: true
-  minhash: true
+  minhash: false
   decontam_13gram: true
   eval_jsonl: null
 
@@ -64,7 +64,7 @@ packing:
   dtype: uint16
   shard_tokens: 50000000
   compress_zstd: true
-  flush_every_shards: 8
+  flush_every_shards: 2
   flush_interval_seconds: 300
 
 upload:
