@@ -17,6 +17,7 @@ from concurrent.futures import ProcessPoolExecutor
 from datetime import date
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import queue
@@ -184,6 +185,64 @@ def _extract_language(row: Mapping[str, Any]) -> tuple[str | None, float | None]
     return lang_str, lang_score
 
 
+def _row_passes_filters(
+    row: Mapping[str, Any],
+    filters: Sequence[Mapping[str, Any]] | None,
+) -> tuple[bool, str | None]:
+    """Evaluate config-driven row filters; return ``(passed, reason_or_none)``.
+
+    Reasons: ``'missing_field'`` when a filter column is absent/None/empty-list,
+    or ``'filtered_out'`` when the predicate evaluates False.
+    Supports numeric list aggregation (``mean``/``max``/``min``) for fields
+    such as ``finepdfs-edu``'s ``fw_edu_scores``.
+    """
+    if not filters:
+        return True, None
+    for flt in filters:
+        col = str(flt["column"])
+        op = str(flt["op"])
+        target = flt["value"]
+        agg = str(flt.get("agg") or "mean")
+        if col not in row or row[col] is None:
+            return False, "missing_field"
+        val = row[col]
+        if isinstance(val, (list, tuple)):
+            nums = [
+                float(x)
+                for x in val
+                if isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(float(x))
+            ]
+            if not nums:
+                return False, "missing_field"
+            if agg == "max":
+                val = max(nums)
+            elif agg == "min":
+                val = min(nums)
+            else:
+                val = sum(nums) / len(nums)
+        if op == "==":
+            ok = val == target
+        elif op == "!=":
+            ok = val != target
+        elif op in (">=", ">", "<=", "<"):
+            if not isinstance(val, (int, float)) or isinstance(val, bool) or not math.isfinite(float(val)):
+                return False, "missing_field"
+            fv, ft = float(val), float(target)
+            if op == ">=":
+                ok = fv >= ft
+            elif op == ">":
+                ok = fv > ft
+            elif op == "<=":
+                ok = fv <= ft
+            else:
+                ok = fv < ft
+        else:
+            raise ValueError(f"Unsupported filter op: {op!r}")
+        if not ok:
+            return False, "filtered_out"
+    return True, None
+
+
 def _resolve_hf_token(hf_token: str | None = None) -> str | None:
     return hf_token or os.environ.get("HF_TOKEN") or os.environ.get("HUGGINGFACE_HUB_TOKEN")
 
@@ -342,6 +401,10 @@ def _iter_source_rows_with_cursor(
     split = str(spec.get("split") or "train")
     text_col = str(spec.get("text_column") or "").strip()
     text_columns = [text_col] if text_col else ["text", "content", "document", "passage"]
+    for flt in (spec.get("filters") or ()):
+        fcol = str(flt.get("column") or "").strip()
+        if fcol and fcol not in text_columns:
+            text_columns.append(fcol)
 
     resolved_revision: str | None = None
     entries: list[Any] = []
@@ -380,6 +443,12 @@ def _iter_source_rows_with_cursor(
             log_stage("STREAM", f"Parquet discovery failed for {repo_id}: {exc}")
 
     if entries:
+        s_idx = spec.get("start_file_idx")
+        e_idx = spec.get("end_file_idx")
+        if s_idx is not None or e_idx is not None:
+            entries = entries[int(s_idx or 0) : (int(e_idx) if e_idx is not None else None)]
+        if bool(spec.get("reverse_files", False)):
+            entries = list(reversed(entries))
         assert "/" in repo_id, (
             f"QnaParquetDomainReader requires 'namespace/name' repo_id, got {repo_id!r} "
             f"(resolved_revision={resolved_revision!r})."
@@ -410,6 +479,12 @@ def _iter_source_rows_with_cursor(
         return
 
     # Fallback: datasets streaming (honors row_offset skip).
+    if bool(spec.get("reverse_files", False)) or spec.get("start_file_idx") is not None or spec.get("end_file_idx") is not None:
+        log_stage(
+            "STREAM",
+            f"WARNING source={source_name} fell back to datasets streaming; "
+            f"reverse_files/file_idx slicing is only enforced on the Parquet path.",
+        )
     from datasets import load_dataset
 
     kwargs: dict[str, Any] = {"split": split, "streaming": True}
@@ -896,6 +971,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Run offline using synthetic prose while still enforcing the YAML schema.",
     )
+    p.add_argument(
+        "--domain-probe",
+        type=int,
+        default=0,
+        help="Stream N rows per source, report filter pass rate & bytes/token, and exit without packing.",
+    )
     return p.parse_args(argv)
 
 
@@ -1294,7 +1375,30 @@ def _load_saved_tokenizer(load_dir: str | Path, *, expected_vocab_size: int | No
         tok = AutoTokenizer.from_pretrained(str(target), use_fast=True)
     except Exception:
         tok = PreTrainedTokenizerFast(tokenizer_file=str(tok_json))
-    validate_qna_tokenizer(tok)
+    special_ids = validate_qna_tokenizer(tok)
+    if len(tok) > 65535:
+        raise ValueError(f"Loaded tokenizer vocab_size={len(tok)} exceeds uint16 max (65535).")
+    if expected_vocab_size is not None and len(tok) > int(expected_vocab_size):
+        raise ValueError(
+            f"Loaded tokenizer vocab_size={len(tok)} exceeds configured vocab_size={expected_vocab_size}."
+        )
+    for st_name, st_id in special_ids.items():
+        if not (0 <= int(st_id) < len(tok)):
+            raise ValueError(f"Special token {st_name!r} ID {st_id} out of bounds for vocab_size={len(tok)}.")
+    sp_meta = target / "qna_special_tokens.json"
+    if sp_meta.is_file():
+        meta_obj = json.loads(sp_meta.read_text(encoding="utf-8"))
+        for st_name, st_id in (meta_obj.get("special_tokens") or {}).items():
+            if not (0 <= int(st_id) < 65536 and int(st_id) < len(tok)):
+                raise ValueError(
+                    f"qna_special_tokens.json token {st_name!r} ID {st_id} invalid for uint16/vocab={len(tok)}."
+                )
+    rt_sample = "Solve x + 2 >= 5 for real numbers; paragraph check."
+    rt_ids = tok.encode(rt_sample, add_special_tokens=False)
+    if any(i < 0 or i >= len(tok) for i in rt_ids):
+        raise ValueError("Tokenizer encode produced out-of-range token ID.")
+    if tok.decode(rt_ids, skip_special_tokens=False) != rt_sample:
+        raise ValueError(f"Tokenizer round-trip mismatch on probe string: {rt_sample!r}")
     if expected_vocab_size is not None and len(tok) != int(expected_vocab_size):
         log_stage(
             "TOKENIZER",
@@ -1320,6 +1424,7 @@ def _iter_interleaved_clean_docs(
     synthetic_prefix: str = "pretrain",
     batch_size: int = 512,
     max_synthetic_docs: int | None = None,
+    domain_stats: dict[str, dict[str, Any]] | None = None,
 ) -> Iterator[str]:
     """Yield cleaned, deduped, decontaminated docs via weighted round-robin interleaving."""
     def _accept_cleaned(c: str | None) -> str | None:
@@ -1358,7 +1463,22 @@ def _iter_interleaved_clean_docs(
     iters: dict[str, Iterator[tuple[dict[str, Any], dict[str, Any]]]] = {}
     weights: dict[str, float] = {}
     text_cols: dict[str, str] = {}
+    src_filters: dict[str, list[Mapping[str, Any]]] = {}
     counts: dict[str, int] = {}
+
+    def _dstat(sname: str) -> dict[str, Any]:
+        return domain_stats.setdefault(  # type: ignore[union-attr]
+            sname,
+            {
+                "raw_docs": 0,
+                "filtered_out": 0,
+                "missing_filter_field": 0,
+                "dedup_dropped": 0,
+                "decontam_dropped": 0,
+                "kept_docs": 0,
+                "utf8_bytes": 0,
+            },
+        )
 
     for spec in active_specs:
         name = str(spec["name"])
@@ -1378,6 +1498,7 @@ def _iter_interleaved_clean_docs(
         )
         weights[name] = float(spec["weight"])
         text_cols[name] = str(spec.get("text_column") or "").strip()
+        src_filters[name] = list(spec.get("filters") or ())
         counts[name] = 0
         log_stage(
             "STREAM",
@@ -1396,6 +1517,19 @@ def _iter_interleaved_clean_docs(
             del iters[chosen]
             continue
         cursor_map[chosen] = next_cursor
+        if domain_stats is not None:
+            _dstat(chosen)["raw_docs"] += 1
+        passed_flt, flt_reason = _row_passes_filters(row, src_filters.get(chosen))
+        if not passed_flt:
+            stats.seen += 1
+            if flt_reason == "missing_field":
+                stats.dropped_empty += 1
+                if domain_stats is not None:
+                    _dstat(chosen)["missing_filter_field"] += 1
+            else:
+                if domain_stats is not None:
+                    _dstat(chosen)["filtered_out"] += 1
+            continue
         tcol = text_cols[chosen]
         raw_text: str | None = None
         if tcol and isinstance(row.get(tcol), str) and row[tcol].strip():
@@ -1414,9 +1548,22 @@ def _iter_interleaved_clean_docs(
             language=lang,
             language_score=lang_score,
         )
+        prev_dedup = stats.dropped_exact_dedup + stats.dropped_minhash_dedup
+        prev_dec = stats.dropped_decontam_sha1 + stats.dropped_decontam_13gram
         kept = _accept_cleaned(c)
         if kept is None:
+            if domain_stats is not None:
+                if (stats.dropped_exact_dedup + stats.dropped_minhash_dedup) > prev_dedup:
+                    _dstat(chosen)["dedup_dropped"] += 1
+                elif (stats.dropped_decontam_sha1 + stats.dropped_decontam_13gram) > prev_dec:
+                    _dstat(chosen)["decontam_dropped"] += 1
+                else:
+                    _dstat(chosen)["filtered_out"] += 1
             continue
+        if domain_stats is not None:
+            st = _dstat(chosen)
+            st["kept_docs"] += 1
+            st["utf8_bytes"] += len(kept.encode("utf-8"))
         counts[chosen] += 1
         yield kept
 
@@ -1846,7 +1993,71 @@ def main(argv: list[str] | None = None) -> int:
                 log_stage("STREAM", f"No remote HF cursor found ({exc}); starting fresh.")
 
         decontam_enabled = bool(dedup_cfg["decontam_13gram"])
-        eval_jsonl = dedup_cfg.get("eval_jsonl")
+        eval_jsonl = dedup_cfg.get("eval_jsonl") or val_cfg.get("holdout_decontam_jsonl")
+        domain_stats: dict[str, dict[str, Any]] = {}
+
+        if args.domain_probe and args.domain_probe > 0:
+            from tokenizers import Tokenizer
+            tok_dir_probe = tok_cfg.get("load_from")
+            probe_tok = Tokenizer.from_file(str(Path(tok_dir_probe) / "tokenizer.json")) if tok_dir_probe and Path(tok_dir_probe, "tokenizer.json").is_file() else None
+            probe_n = int(args.domain_probe)
+            probe_out: dict[str, Any] = {}
+            for spec in sources_cfg:
+                if float(spec.get("weight", 0.0)) <= 0.0:
+                    continue
+                sname = str(spec["name"])
+                raw_c = passed_c = miss_c = flt_c = total_b = total_t = 0
+                sample_toks: list[str] = []
+                for row, _ in _iter_source_rows_with_cursor(
+                    spec,
+                    cursor_state={"file_idx": 0, "row_group": 0, "row_offset": 0, "tokens_emitted": 0},
+                    hf_token=hf_token,
+                    prefetch_root=prefetch_root,
+                    batch_size=min(256, probe_n * 2),
+                ):
+                    raw_c += 1
+                    ok, rsn = _row_passes_filters(row, spec.get("filters"))
+                    if not ok:
+                        if rsn == "missing_field":
+                            miss_c += 1
+                        else:
+                            flt_c += 1
+                        if raw_c >= probe_n * 10:
+                            break
+                        continue
+                    tcol = str(spec.get("text_column") or "text")
+                    raw_txt = row.get(tcol) if isinstance(row.get(tcol), str) else _pick_text_column(row)
+                    cleaned = _clean_doc_from_config(raw_txt or "", scrubber_cfg, stats=FilterStats())
+                    if cleaned is None:
+                        flt_c += 1
+                        if raw_c >= probe_n * 10:
+                            break
+                        continue
+                    passed_c += 1
+                    total_b += len(cleaned.encode("utf-8"))
+                    if probe_tok is not None:
+                        enc = probe_tok.encode(cleaned, add_special_tokens=False)
+                        total_t += len(enc.ids)
+                        if not sample_toks:
+                            sample_toks = enc.tokens[:20]
+                    if passed_c >= probe_n or raw_c >= probe_n * 10:
+                        break
+                bpt = round(total_b / total_t, 4) if total_t > 0 else None
+                probe_out[sname] = {
+                    "raw_docs": raw_c,
+                    "kept_docs": passed_c,
+                    "filtered_out": flt_c,
+                    "missing_filter_field": miss_c,
+                    "pass_rate": round(passed_c / max(1, raw_c), 4),
+                    "utf8_bytes": total_b,
+                    "tokens": total_t,
+                    "bytes_per_token": bpt,
+                    "sample_tokens": sample_toks,
+                }
+                log_stage("PROBE", f"source={sname} {json.dumps(probe_out[sname])}")
+            probe_path = out_dir / "domain_probe.json"
+            probe_path.write_text(json.dumps(probe_out, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            return 0
 
         if stage in {"tokenizer_sweep", "ablation", "pretrain"}:
             load_from = tok_cfg.get("load_from")
@@ -2173,8 +2384,13 @@ def main(argv: list[str] | None = None) -> int:
                             seed=seed + 31,
                             batch_size=batch_size,
                             max_synthetic_docs=2000 if args.synthetic_smoke else None,
+                            domain_stats=domain_stats,
                         )
                     )
+                    if str(pack_cfg["dtype"]) == "uint16":
+                        for a_chk in arms:
+                            if a_chk.vocab_size > 65535:
+                                raise ValueError(f"uint16 overflow for {a_chk.arm_name}: vocab_size={a_chk.vocab_size}")
                     summaries = _pack_train_arms_streaming(
                         doc_stream=doc_stream,
                         arms=arms,
@@ -2277,6 +2493,12 @@ def main(argv: list[str] | None = None) -> int:
                     for r in rl_prompts:
                         fh.write(json.dumps(r) + "\n")
 
+        if domain_stats:
+            ds_path = out_dir / "domain_stats.json"
+            ds_path.write_text(json.dumps(domain_stats, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            meta_artifacts.append(ds_path)
+            log_stage("SUMMARY", f"domain_stats={json.dumps(domain_stats, sort_keys=True)}")
+
         filter_stats_path = out_dir / "filter_stats.json"
         filter_stats_payload = stats.to_dict()
         filter_stats_path.write_text(
@@ -2317,6 +2539,9 @@ def main(argv: list[str] | None = None) -> int:
                     (filter_stats_path, f"{prefix_s}/{filter_stats_path.name}" if prefix_s else filter_stats_path.name),
                     (log_file_path, f"{prefix_s}/{log_file_path.name}" if prefix_s else log_file_path.name),
                 ]
+                ds_file = out_dir / "domain_stats.json"
+                if ds_file.is_file():
+                    final_entries.append((ds_file, f"{prefix_s}/{ds_file.name}" if prefix_s else ds_file.name))
                 if cursor_file.is_file():
                     final_entries.append((cursor_file, default_remote_cursor_path(prefix_s, stage=stage)))
                 upload_entries = final_entries

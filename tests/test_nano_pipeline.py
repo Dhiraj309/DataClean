@@ -887,6 +887,155 @@ def test_mid_run_hf_resume_skips_retrain_and_appends_shard_00001(
     assert summaries["shards_superbpe"].next_shard_index == 2
 
 
+def test_pretrain_20b_and_anneal_3b_configs_and_disjoint_cursors() -> None:
+    from nano_config import load_nano_config
+    from qna_shard_writer import default_remote_cursor_path
+
+    # ablation_1b.yaml still parses cleanly with zero regressions.
+    c_1b = load_nano_config("configs/ablation_1b.yaml")
+    assert c_1b["run"]["target_tokens"] == 1_000_000_000
+
+    c_s1 = load_nano_config("configs/pretrain_20b.yaml")
+    c_s2 = load_nano_config("configs/anneal_3b.yaml")
+
+    assert c_s1["run"]["target_tokens"] == 17_000_000_000
+    assert c_s2["run"]["target_tokens"] == 3_000_000_000
+    assert abs(sum(s["weight"] for s in c_s1["sources"]) - 1.0) < 1e-6
+    assert abs(sum(s["weight"] for s in c_s2["sources"]) - 1.0) < 1e-6
+    assert c_s1["packing"]["dtype"] == "uint16"
+    assert c_s2["packing"]["dtype"] == "uint16"
+    assert c_s1["tokenizer"]["vocab_size"] == 16384
+    assert c_s2["tokenizer"]["vocab_size"] == 16384
+    assert c_s1["tokenizer"]["stage1_ratio"] == 0.90
+    assert c_s2["tokenizer"]["stage1_ratio"] == 0.90
+
+    # Strictly disjoint output dir, HF prefix, and _state cursor names.
+    assert c_s1["run"]["output_dir"] != c_s2["run"]["output_dir"]
+    assert c_s1["upload"]["path_prefix"] != c_s2["upload"]["path_prefix"]
+    cur1 = default_remote_cursor_path(c_s1["upload"]["path_prefix"], stage=c_s1["run"]["stage"])
+    cur2 = default_remote_cursor_path(c_s2["upload"]["path_prefix"], stage=c_s2["run"]["stage"])
+    assert cur1 != cur2
+    assert all(bool(s.get("reverse_files")) for s in c_s2["sources"])
+
+
+def test_row_passes_filters_and_finepdfs_list_agg() -> None:
+    filters = [
+        {"column": "full_doc_lid", "op": "==", "value": "eng_Latn"},
+        {"column": "full_doc_lid_score", "op": ">=", "value": 0.90},
+        {"column": "fw_edu_scores", "op": ">=", "value": 2.0, "agg": "mean"},
+    ]
+    # Valid English FinePDFs row
+    ok, rsn = nano_prepare_data._row_passes_filters(
+        {"full_doc_lid": "eng_Latn", "full_doc_lid_score": 0.96, "fw_edu_scores": [2.2, 2.6]},
+        filters,
+    )
+    assert ok is True and rsn is None
+
+    # Wrong language (matches real row[0] seen in live HF peek!)
+    ok, rsn = nano_prepare_data._row_passes_filters(
+        {"full_doc_lid": "bul_Cyrl", "full_doc_lid_score": 0.99, "fw_edu_scores": [3.0]},
+        filters,
+    )
+    assert ok is False and rsn == "filtered_out"
+
+    # Low lid score
+    ok, rsn = nano_prepare_data._row_passes_filters(
+        {"full_doc_lid": "eng_Latn", "full_doc_lid_score": 0.72, "fw_edu_scores": [3.0]},
+        filters,
+    )
+    assert ok is False and rsn == "filtered_out"
+
+    # Low mean fw_edu_scores
+    ok, rsn = nano_prepare_data._row_passes_filters(
+        {"full_doc_lid": "eng_Latn", "full_doc_lid_score": 0.95, "fw_edu_scores": [1.4, 0.7]},
+        filters,
+    )
+    assert ok is False and rsn == "filtered_out"
+
+    # Missing / empty fw_edu_scores
+    ok, rsn = nano_prepare_data._row_passes_filters(
+        {"full_doc_lid": "eng_Latn", "full_doc_lid_score": 0.95, "fw_edu_scores": []},
+        filters,
+    )
+    assert ok is False and rsn == "missing_field"
+
+
+def test_13gram_decontam_drops_holdout_overlap(tmp_path: Path) -> None:
+    holdout_snippet = (
+        "archived validation passage describes how geothermal reservoirs circulate heated mineral water beneath volcanic ridges"
+    )
+    holdout_file = tmp_path / "val_holdout.jsonl"
+    holdout_file.write_text(json.dumps({"text": holdout_snippet}) + "\n", encoding="utf-8")
+
+    decontam = Decontaminator(eval_jsonl=str(holdout_file), ngram_size=13)
+    contaminated = f"Introductory notes before citation: {holdout_snippet} followed by summary."
+    clean = "A completely unrelated paragraph about classical counterpoint harmony in baroque organ music."
+    assert decontam.is_contaminated(contaminated) == "13gram"
+    assert decontam.is_contaminated(clean) is None
+
+
+def test_stage1_and_stage2_select_disjoint_first_parquet_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from nano_config import load_nano_config
+    from qna_parquet_stream import ParquetFileEntry
+
+    c_s1 = load_nano_config("configs/pretrain_20b.yaml")
+    c_s2 = load_nano_config("configs/anneal_3b.yaml")
+
+    def _fake_discover(rid, *, config_name=None, data_dir=None, split="train", token=None, local_files=None, hf_api=None):
+        entries = [
+            ParquetFileEntry(path=f"{data_dir or 'data'}/part-{i:05d}.parquet", size=1024, revision="a" * 40)
+            for i in range(10)
+        ]
+        return "a" * 40, entries
+
+    selected: dict[tuple[str, str], str] = {}
+
+    class _CaptureReader:
+        def __init__(self, *, source_key, repo_id, files, text_columns, format_messages=False, cursor=None, batch_size=1024, prefetcher, hfs=None):
+            selected[(_current_cfg, source_key)] = files[0].path
+
+        def next_batch(self):
+            return None
+
+    monkeypatch.setattr(nano_prepare_data, "discover_source_parquet_files", _fake_discover)
+    monkeypatch.setattr(nano_prepare_data, "QnaParquetDomainReader", _CaptureReader)
+
+    for label, cfg in (("s1", c_s1), ("s2", c_s2)):
+        _current_cfg = label
+        for spec in cfg["sources"]:
+            list(
+                nano_prepare_data._iter_source_rows_with_cursor(
+                    spec,
+                    cursor_state={"file_idx": 0, "row_group": 0, "row_offset": 0, "tokens_emitted": 0},
+                    hf_token=None,
+                    prefetch_root=tmp_path,
+                )
+            )
+
+    for sname in ("fineweb_edu", "dclm", "finepdfs_edu", "finemath"):
+        assert selected[("s1", sname)] != selected[("s2", sname)], (
+            f"Expected disjoint first Parquet file for {sname}, both selected {selected[('s1', sname)]}"
+        )
+
+
+def test_row_passes_filters_nan_and_non_numeric_edge_cases() -> None:
+    import math
+
+    for agg in ("mean", "max", "min"):
+        flt = [{"column": "fw_edu_scores", "op": ">=", "value": 2.0, "agg": agg}]
+        for bad_val in (None, [], ["bad", None], [float("nan")], float("nan"), float("inf")):
+            ok, rsn = nano_prepare_data._row_passes_filters({"fw_edu_scores": bad_val}, flt)
+            assert ok is False and rsn == "missing_field", f"agg={agg} bad_val={bad_val!r} -> {(ok, rsn)}"
+        # Mixed list with NaN drops NaN and computes over finite numbers cleanly.
+        ok, rsn = nano_prepare_data._row_passes_filters({"fw_edu_scores": [2.5, float("nan")]}, flt)
+        assert ok is True and rsn is None
+        assert not math.isnan(2.5)
+
+
+
+
 
 
 

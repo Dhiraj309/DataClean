@@ -1,34 +1,53 @@
 run:
   stage: pretrain
   seed: 42
-  output_dir: /tmp/nano_data
-  target_tokens: 20000000000
+  output_dir: /tmp/nano_pretrain_20b_stage1
+  target_tokens: 17000000000
 
 sources:
   - name: fineweb_edu
-    repo_id: HuggingFaceFW/fineweb_edu_100BT-shuffled
-    config: null
+    repo_id: HuggingFaceFW/fineweb-edu
+    config: sample-100BT
     split: train
     text_column: text
-    weight: 0.57
+    weight: 0.40
     license: odc-by
-    path_prefix: data
+    path_prefix: sample/100BT
+    filters:
+      - column: int_score
+        op: ">="
+        value: 3
   - name: dclm
     repo_id: HuggingFaceFW/dclm_100BT-shuffled
     config: null
     split: train
     text_column: text
-    weight: 0.38
+    weight: 0.30
     license: odc-by
     path_prefix: data
-  - name: cosmopedia_v2
-    repo_id: HuggingFaceTB/smollm-corpus
-    config: cosmopedia-v2
+  - name: finepdfs_edu
+    repo_id: HuggingFaceFW/finepdfs-edu
+    config: eng_Latn
+    split: train
+    text_column: text
+    weight: 0.25
+    license: odc-by
+    path_prefix: data/eng_Latn
+    filters:
+      - column: full_doc_lid
+        op: "=="
+        value: eng_Latn
+      - column: full_doc_lid_score
+        op: ">="
+        value: 0.85
+  - name: finemath
+    repo_id: HuggingFaceTB/finemath
+    config: finemath-4plus
     split: train
     text_column: text
     weight: 0.05
-    license: apache-2.0
-    path_prefix: cosmopedia-v2
+    license: odc-by
+    path_prefix: finemath-4plus
 
 scrubber:
   unicode_norm: NFC
@@ -45,7 +64,7 @@ scrubber:
 
 dedup:
   exact_hash: true
-  minhash: true
+  minhash: false
   decontam_13gram: true
   eval_jsonl: null
 
@@ -55,10 +74,18 @@ tokenizer:
   stage1_ratio: 0.90
   train_docs: 100000
   min_frequency: 2
+  # Default: reuse the finished 1B SuperBPE 0.90 tokenizer downloaded locally from
+  # Dhiraj45/nano-ablation-1b-runs (tok_superbpe_1b/final_model/).
+  # To retrain on 200k-500k domain-matched scrubbed docs instead, set load_from: null
+  # and bump train_docs: 200000 (or 500000).
+  load_from: /tmp/tok_superbpe_1b
 
 validation:
   max_docs: 512
   target_bytes: 1048576
+  # Set to the local read-only copy of the 1B locked validation holdout JSON/JSONL
+  # (1,046,876 UTF-8 bytes / 212,499 SuperBPE 0.90 tokens) for 13-gram decontamination.
+  holdout_decontam_jsonl: null
 
 packing:
   dtype: uint16
@@ -68,7 +95,8 @@ packing:
   flush_interval_seconds: 300
 
 upload:
-  hf_repo: Dhiraj45/nano-pretrain-20b
-  path_prefix: nano_20b
+  # NEW private target repo — CONFIRM name before enabling HF upload.
+  hf_repo: Dhiraj45/nano-pretrain-20b-stage1
+  path_prefix: pretrain_20b_stage1
   private: true
   token_env: HF_TOKEN

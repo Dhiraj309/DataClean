@@ -1,0 +1,107 @@
+run:
+  stage: pretrain
+  seed: 1337
+  output_dir: /tmp/nano_anneal_3b
+  target_tokens: 3000000000
+
+sources:
+  - name: fineweb_edu
+    repo_id: HuggingFaceFW/fineweb-edu
+    config: sample-100BT
+    split: train
+    text_column: text
+    weight: 0.35
+    license: odc-by
+    path_prefix: sample/100BT
+    reverse_files: true
+    filters:
+      - column: int_score
+        op: ">="
+        value: 4
+  - name: finepdfs_edu
+    repo_id: HuggingFaceFW/finepdfs-edu
+    config: eng_Latn
+    split: train
+    text_column: text
+    weight: 0.30
+    license: odc-by
+    path_prefix: data/eng_Latn
+    reverse_files: true
+    filters:
+      - column: full_doc_lid
+        op: "=="
+        value: eng_Latn
+      - column: full_doc_lid_score
+        op: ">="
+        value: 0.90
+      - column: fw_edu_scores
+        op: ">="
+        value: 2.0
+        agg: mean
+  - name: dclm
+    repo_id: HuggingFaceFW/dclm_100BT-shuffled
+    config: null
+    split: train
+    text_column: text
+    weight: 0.20
+    license: odc-by
+    path_prefix: data
+    reverse_files: true
+  - name: finemath
+    repo_id: HuggingFaceTB/finemath
+    config: finemath-4plus
+    split: train
+    text_column: text
+    weight: 0.15
+    license: odc-by
+    path_prefix: finemath-4plus
+    reverse_files: true
+
+scrubber:
+  unicode_norm: NFC
+  repair_mojibake: conditional_ftfy
+  strip_html: true
+  redact_pii: true
+  strip_boilerplate: true
+  english_filter: true
+  code_filter: false
+  min_chars: 120
+  max_chars: 100000
+  max_dup_line_ratio: 0.30
+  max_rep_5gram_ratio: 0.20
+
+dedup:
+  exact_hash: true
+  minhash: false
+  decontam_13gram: true
+  eval_jsonl: null
+
+tokenizer:
+  variants: [superbpe]
+  vocab_size: 16384
+  stage1_ratio: 0.90
+  train_docs: 100000
+  min_frequency: 2
+  # Default: reuse the exact finished 1B SuperBPE 0.90 tokenizer downloaded locally from
+  # Dhiraj45/nano-ablation-1b-runs (tok_superbpe_1b/final_model/).
+  load_from: /tmp/tok_superbpe_1b
+
+validation:
+  max_docs: 512
+  target_bytes: 1048576
+  # Reuse the exact same 1B locked validation holdout JSON/JSONL read-only for 13-gram decontam.
+  holdout_decontam_jsonl: null
+
+packing:
+  dtype: uint16
+  shard_tokens: 100000000
+  compress_zstd: true
+  flush_every_shards: 2
+  flush_interval_seconds: 300
+
+upload:
+  # NEW private target repo — strictly disjoint from Stage 1 (_state/anneal_3b_*).
+  hf_repo: Dhiraj45/nano-anneal-3b
+  path_prefix: anneal_3b
+  private: true
+  token_env: HF_TOKEN

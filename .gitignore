@@ -218,3 +218,8 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Local nano pipeline artifacts, state cursors, and logs
+artifacts/
+_state/
+logs/

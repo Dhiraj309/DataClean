@@ -88,7 +88,7 @@ _ALLOWED_SECTION_KEYS: dict[str, frozenset[str]] = {
             "load_from",
         }
     ),
-    "validation": frozenset({"max_docs", "target_bytes"}),
+    "validation": frozenset({"max_docs", "target_bytes", "holdout_decontam_jsonl"}),
     "packing": frozenset(
         {
             "dtype",
@@ -114,8 +114,15 @@ _ALLOWED_SOURCE_KEYS: frozenset[str] = frozenset(
         "path_prefix",
         "role",
         "max_rows",
+        "filters",
+        "reverse_files",
+        "start_file_idx",
+        "end_file_idx",
     }
 )
+_ALLOWED_FILTER_OPS: frozenset[str] = frozenset({"==", "!=", ">=", ">", "<=", "<"})
+_ALLOWED_FILTER_AGGS: frozenset[str] = frozenset({"mean", "max", "min"})
+_ALLOWED_FILTER_KEYS: frozenset[str] = frozenset({"column", "op", "value", "agg"})
 
 _FORBIDDEN_SECRET_KEYS: frozenset[str] = frozenset(
     {"token", "hf_token", "api_key", "secret", "password", "access_token"}
@@ -292,6 +299,34 @@ def _validate_config(cfg: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(src["split"], str) or not src["split"].strip():
             raise ValueError(f"sources[{idx}].split must be a non-empty string.")
         _require_num(src["weight"], f"sources[{idx}].weight", min_val=0.0)
+        if "reverse_files" in src and src["reverse_files"] is not None:
+            _require_bool(src["reverse_files"], f"sources[{idx}].reverse_files")
+        if "start_file_idx" in src and src["start_file_idx"] is not None:
+            _require_int(src["start_file_idx"], f"sources[{idx}].start_file_idx", min_val=0)
+        if "end_file_idx" in src and src["end_file_idx"] is not None:
+            _require_int(src["end_file_idx"], f"sources[{idx}].end_file_idx", min_val=1)
+        if "filters" in src and src["filters"] is not None:
+            if not isinstance(src["filters"], list):
+                raise ValueError(f"sources[{idx}].filters must be a list of filter mappings.")
+            for f_idx, flt in enumerate(src["filters"]):
+                _require_keys(
+                    f"sources[{idx}].filters[{f_idx}]",
+                    flt,
+                    ("column", "op", "value"),
+                    _ALLOWED_FILTER_KEYS,
+                )
+                if not isinstance(flt["column"], str) or not flt["column"].strip():
+                    raise ValueError(f"sources[{idx}].filters[{f_idx}].column must be a non-empty string.")
+                if flt["op"] not in _ALLOWED_FILTER_OPS:
+                    raise ValueError(
+                        f"Invalid op {flt['op']!r} in sources[{idx}].filters[{f_idx}]; "
+                        f"expected one of {sorted(_ALLOWED_FILTER_OPS)}."
+                    )
+                if "agg" in flt and flt["agg"] is not None and flt["agg"] not in _ALLOWED_FILTER_AGGS:
+                    raise ValueError(
+                        f"Invalid agg {flt['agg']!r} in sources[{idx}].filters[{f_idx}]; "
+                        f"expected one of {sorted(_ALLOWED_FILTER_AGGS)}."
+                    )
 
     is_pretrain_like = run["stage"] in {"tokenizer_sweep", "ablation", "pretrain"}
     if is_pretrain_like:
