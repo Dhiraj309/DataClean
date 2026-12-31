@@ -7,7 +7,7 @@ Colab- and Kaggle-ready Jupyter notebooks in exact execution order, backed by sh
 - **HF-only persistence (no Google Drive, no persistent local storage):** Do not add or re-enable `USE_GOOGLE_DRIVE` or rely on Colab/Kaggle/VM local disks surviving disconnects.
 - **Ephemeral scratch only:** Local disk (`/kaggle/temp`, `/tmp`, working scratch) holds only in-flight shards/files; verify upload on HF (remote path exists + matching byte size) before deleting local scratch copies.
 - **Few-minute recovery & native resume:** Flush every **`1` shard** (`--set packing.flush_every_shards=1 --set packing.flush_interval_seconds=180`). Always push `tokenizer_v2/` and `validation/` artifacts right after checks pass, push `logs/<stage>.log` + stats JSONs in `try ... finally` on exit/interrupt/error, and treat HF's newest `_state/*_cursor.json` as the single source of truth on startup so a fresh VM resumes natively.
-- **Dynamic HF discovery & secrets:** Derive namespace and all repo IDs from `HF_TOKEN` login (`whoami()["name"]`) — never hardcode usernames in notebook code, and never print, log, or commit `HF_TOKEN`, `GH_TOKEN`, or raw `whoami()` dicts.
+- **Dynamic HF discovery & secrets:** Derive namespace and all repo IDs from `HF_TOKEN` login (`whoami()["name"]`) — never hardcode usernames in notebook code, and never print, log, or commit `HF_TOKEN`, `GH_TOKEN`, or raw `whoami()` dicts. When `HF_TOKEN` is missing from env vars and Colab/Kaggle Secrets, `nb_utils.load_hf_token()` falls back to a hidden `getpass` prompt in interactive sessions (Colab, Jupyter, non-batch Kaggle, or TTY) and caches it in `os.environ["HF_TOKEN"]`.
 
 ## Execution Order & Recovery Window
 

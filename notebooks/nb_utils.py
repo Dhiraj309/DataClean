@@ -141,15 +141,38 @@ def wipe_local_cursor(local_cursor_path: str | Path) -> None:
         print(f"Cleared stale local cursor (HF is single source of truth): {p}")
 
 
-def _is_interactive() -> bool:
+def _has_ipython_kernel() -> bool:
     try:
-        return bool(sys.stdin and sys.stdin.isatty())
+        ip = get_ipython()  # type: ignore[name-defined]
+        return ip is not None
+    except NameError:
+        return False
     except Exception:
         return False
 
 
-def load_hf_token(*, env_var: str = "HF_TOKEN", interactive: bool | None = None) -> str:
-    """Resolve HF token securely without printing or logging its value."""
+def _is_interactive() -> bool:
+    """Return True for interactive terminals, Colab, and non-batch Jupyter/Kaggle sessions."""
+    if os.environ.get("KAGGLE_KERNEL_RUN_TYPE", "").strip().lower() == "batch":
+        return False
+    if os.environ.get("CI", "").strip().lower() in {"1", "true"}:
+        return False
+    if detect_runtime() == "colab":
+        return True
+    if _has_ipython_kernel():
+        return True
+    try:
+        return bool(sys.stdin is not None and sys.stdin.isatty())
+    except Exception:
+        return False
+
+
+def load_hf_token(*, env_var: str = "HF_TOKEN", interactive: bool = True) -> str:
+    """Resolve HF token from env -> Colab/Kaggle Secrets -> hidden getpass prompt.
+
+    Never prints, logs, or echoes the token value. Caches the resolved token in
+    ``os.environ[env_var]`` for subsequent cells and subprocesses.
+    """
     val = os.environ.get(env_var)
     if val and val.strip():
         tok = val.strip()
@@ -157,68 +180,100 @@ def load_hf_token(*, env_var: str = "HF_TOKEN", interactive: bool | None = None)
         print(f"{env_var} source: os.environ['{env_var}']")
         return tok
 
-    try:
-        from google.colab import userdata  # type: ignore[import-not-found]
-
-        sec = userdata.get(env_var)
-        if sec and str(sec).strip():
-            tok = str(sec).strip()
-            os.environ[env_var] = tok
-            print(f"{env_var} source: google.colab.userdata")
-            return tok
-    except Exception:
-        pass
-
-    try:
-        from kaggle_secrets import UserSecretsClient  # type: ignore[import-not-found]
-
-        sec = UserSecretsClient().get_secret(env_var)
-        if sec and str(sec).strip():
-            tok = str(sec).strip()
-            os.environ[env_var] = tok
-            print(f"{env_var} source: kaggle_secrets")
-            return tok
-    except Exception:
-        pass
-
-    allow_prompt = _is_interactive() if interactive is None else interactive
-    if allow_prompt:
-        sec = getpass.getpass(f"{env_var}: ").strip()
-        if sec:
-            os.environ[env_var] = sec
-            print(f"{env_var} source: interactive getpass")
-            return sec
-
     runtime = detect_runtime()
+
+    if runtime == "colab":
+        try:
+            from google.colab import userdata  # type: ignore[import-not-found]
+
+            sec = userdata.get(env_var)
+            if sec and str(sec).strip():
+                tok = str(sec).strip()
+                os.environ[env_var] = tok
+                print(f"{env_var} source: google.colab.userdata")
+                return tok
+        except Exception:
+            pass
+
+    if runtime == "kaggle":
+        try:
+            from kaggle_secrets import UserSecretsClient  # type: ignore[import-not-found]
+
+            sec = UserSecretsClient().get_secret(env_var)
+            if sec and str(sec).strip():
+                tok = str(sec).strip()
+                os.environ[env_var] = tok
+                print(f"{env_var} source: kaggle_secrets")
+                return tok
+        except Exception:
+            pass
+
+    if interactive and _is_interactive():
+        try:
+            raw = getpass.getpass(f"Enter {env_var} (hidden input): ")
+        except (EOFError, KeyboardInterrupt) as exc:
+            raise RuntimeError(
+                f"Cancelled reading {env_var} interactively ({type(exc).__name__}). "
+                f"Set {env_var} via environment variable, Colab Secrets (key icon), "
+                "or Kaggle Secrets (Add-ons -> Secrets)."
+            ) from exc
+        except Exception as exc:
+            raise RuntimeError(
+                f"Interactive prompt for {env_var} unavailable ({type(exc).__name__}). "
+                f"Set {env_var} via environment variable, Colab Secrets (key icon), "
+                "or Kaggle Secrets (Add-ons -> Secrets)."
+            ) from exc
+        tok = raw.strip()
+        if not tok:
+            raise RuntimeError(
+                f"Empty {env_var} entered. "
+                f"Provide a valid token or set {env_var} via env var, Colab Secrets, or Kaggle Secrets."
+            )
+        os.environ[env_var] = tok
+        print(f"{env_var} source: interactive getpass (cached in os.environ['{env_var}'])")
+        return tok
+
     raise RuntimeError(
         f"Missing {env_var} in {runtime} environment. "
         "Set it via environment variable, Colab Secrets (key icon), or Kaggle Secrets "
-        "(Add-ons -> Secrets -> HF_TOKEN) with notebook access enabled."
+        f"(Add-ons -> Secrets -> {env_var}) with notebook access enabled."
     )
 
 
-def load_gh_token() -> str | None:
+def load_gh_token(*, interactive: bool = False) -> str | None:
     """Optionally resolve GH_TOKEN / GITHUB_TOKEN for private GitHub clones."""
+    runtime = detect_runtime()
     for name in ("GH_TOKEN", "GITHUB_TOKEN"):
         val = os.environ.get(name)
         if val and val.strip():
             return val.strip()
-        try:
-            from google.colab import userdata  # type: ignore[import-not-found]
+        if runtime == "colab":
+            try:
+                from google.colab import userdata  # type: ignore[import-not-found]
 
-            sec = userdata.get(name)
-            if sec and str(sec).strip():
-                return str(sec).strip()
-        except Exception:
-            pass
-        try:
-            from kaggle_secrets import UserSecretsClient  # type: ignore[import-not-found]
+                sec = userdata.get(name)
+                if sec and str(sec).strip():
+                    return str(sec).strip()
+            except Exception:
+                pass
+        if runtime == "kaggle":
+            try:
+                from kaggle_secrets import UserSecretsClient  # type: ignore[import-not-found]
 
-            sec = UserSecretsClient().get_secret(name)
-            if sec and str(sec).strip():
-                return str(sec).strip()
+                sec = UserSecretsClient().get_secret(name)
+                if sec and str(sec).strip():
+                    return str(sec).strip()
+            except Exception:
+                pass
+    if interactive and _is_interactive():
+        try:
+            raw = getpass.getpass("Enter GH_TOKEN (hidden input): ")
         except Exception:
-            pass
+            return None
+        tok = raw.strip()
+        if tok:
+            os.environ["GH_TOKEN"] = tok
+            return tok
     return None
 
 
