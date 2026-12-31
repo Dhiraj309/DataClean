@@ -1034,6 +1034,84 @@ def test_row_passes_filters_nan_and_non_numeric_edge_cases() -> None:
         assert not math.isnan(2.5)
 
 
+def test_superbpe_v2_pre_tokenizer_parity() -> None:
+    from qna_superbpe import build_superbpe_v2_pre_tokenizer
+
+    pt = build_superbpe_v2_pre_tokenizer()
+    assert [p for p, _ in pt.pre_tokenize_str("1234567")] == ["1", "234", "567"]
+    assert [p for p, _ in pt.pre_tokenize_str("1000")] == ["1", "000"]
+    assert [p for p, _ in pt.pre_tokenize_str("2026")] == ["2", "026"]
+    assert [p for p, _ in pt.pre_tokenize_str("3.14159")] == ["3", ".", "14", "159"]
+    assert [p for p, _ in pt.pre_tokenize_str("x < y and \nhello world!")] == ["xĠ<ĠyĠandĠĊhelloĠworld!"]
+    assert [p for p, _ in pt.pre_tokenize_str("foo12345bar")] == ["foo", "12", "345", "bar"]
+    assert [p for p, _ in pt.pre_tokenize_str("café")] == ["cafÃ©"]
+
+
+def test_superbpe_v2_training_specials_newline_barrier_and_piece_cap(tmp_path: Path) -> None:
+    from qna_superbpe import QNA_V2_SPECIAL_TOKENS, build_qna_superbpe_v2_tokenizer
+
+    long_word = "supercalifragilisticexpialidocious" * 4
+    corpus = [
+        f"Paragraph one with numbers 1234567 and 2026.\nParagraph two has x < y and {long_word}.\n"
+        f"The quick brown fox jumps over the lazy dog repeatedly in Python: def f(x): return x + 1."
+        for _ in range(120)
+    ]
+    out_dir = tmp_path / "tok_v2"
+    tok = build_qna_superbpe_v2_tokenizer(
+        corpus,
+        vocab_size=640,
+        stage1_ratio=0.80,
+        min_frequency=2,
+        max_piece_bytes=64,
+        seed=7,
+        output_dir=out_dir,
+    )
+    assert len(QNA_V2_SPECIAL_TOKENS) == 24
+    for fn in ("tokenizer.json", "tokenizer_config.json", "qna_special_tokens.json"):
+        assert (out_dir / fn).is_file()
+
+    vocab = tok.get_vocab()
+    special_set = set(QNA_V2_SPECIAL_TOKENS)
+    ids_seen: set[int] = set()
+    for st in QNA_V2_SPECIAL_TOKENS:
+        assert st in vocab
+        tid = int(vocab[st])
+        assert 0 <= tid < 16384 and tid not in ids_seen
+        ids_seen.add(tid)
+        assert tok.encode(st, add_special_tokens=False) == [tid]
+        assert tok.decode([tid], skip_special_tokens=False) == st
+
+    for piece in vocab:
+        if piece in special_set:
+            continue
+        assert len(piece) <= 64, f"Piece exceeds 64 ByteLevel bytes: {len(piece)} {piece!r}"
+        # Newline barrier: no Stage 2 merge may embed 'Ċ' before another character.
+        assert "Ċ" not in piece[:-1], f"Merge crossed newline: {piece!r}"
+
+    meta = json.loads((out_dir / "qna_special_tokens.json").read_text(encoding="utf-8"))
+    assert meta["tokenizer_version"] == "v2"
+    assert meta["pre_tokenizer_type"] == "LLAMA_VOCAB_PRE_TYPE_SUPERBPE"
+    assert meta["max_piece_bytes"] == 64
+
+    reloaded = nano_prepare_data._load_saved_tokenizer(out_dir, expected_vocab_size=640)
+    assert len(reloaded) == len(tok)
+
+
+def test_superbpe_v2_config_loader_versions() -> None:
+    from nano_config import load_nano_config
+
+    s1 = load_nano_config("configs/pretrain_20b.yaml")
+    s2 = load_nano_config("configs/anneal_3b.yaml")
+    ab = load_nano_config("configs/ablation_1b.yaml")
+    assert s1["tokenizer"]["version"] == "v2"
+    assert s2["tokenizer"]["version"] == "v2"
+    assert s1["tokenizer"]["load_from"] == "artifacts/tok_superbpe_v2"
+    assert s2["tokenizer"]["load_from"] == "artifacts/tok_superbpe_v2"
+    assert "version" not in ab["tokenizer"]
+    assert ab["tokenizer"].get("load_from") is None
+
+
+
 
 
 

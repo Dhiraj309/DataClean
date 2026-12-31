@@ -69,16 +69,16 @@ dedup:
   eval_jsonl: null
 
 tokenizer:
+  version: v2
   variants: [superbpe]
   vocab_size: 16384
   stage1_ratio: 0.90
-  train_docs: 100000
+  train_docs: 200000
   min_frequency: 2
-  # Default: reuse the finished 1B SuperBPE 0.90 tokenizer downloaded locally from
-  # Dhiraj45/nano-ablation-1b-runs (tok_superbpe_1b/final_model/).
-  # To retrain on 200k-500k domain-matched scrubbed docs instead, set load_from: null
-  # and bump train_docs: 200000 (or 500000).
-  load_from: /tmp/tok_superbpe_1b
+  # Default: SuperBPE v2 (LLAMA_VOCAB_PRE_TYPE_SUPERBPE 2-regex parity + 24 reserved tokens).
+  # Train via: python3 -u nano_prepare_data.py --config configs/pretrain_20b.yaml --train-tokenizer-only
+  # Fallback to finished 1B v1 tokenizer: set version: v1 and load_from: artifacts/tok_superbpe_1b
+  load_from: artifacts/tok_superbpe_v2
 
 validation:
   max_docs: 512

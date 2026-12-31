@@ -74,6 +74,7 @@ from qna_superbpe import (
     END_TOKEN,
     EOS_TOKEN,
     QNA_SPECIAL_TOKENS,
+    QNA_V2_SPECIAL_TOKENS,
     SEARCH_CLOSE_TOKEN,
     SEARCH_OPEN_TOKEN,
     TOOL_OUT_CLOSE_TOKEN,
@@ -81,6 +82,7 @@ from qna_superbpe import (
     USER_TOKEN,
     build_qna_bpe_tokenizer,
     build_qna_superbpe_tokenizer,
+    build_qna_superbpe_v2_tokenizer,
     run_tokenizer_sweep,
     validate_qna_tokenizer,
 )
@@ -1375,7 +1377,13 @@ def _load_saved_tokenizer(load_dir: str | Path, *, expected_vocab_size: int | No
         tok = AutoTokenizer.from_pretrained(str(target), use_fast=True)
     except Exception:
         tok = PreTrainedTokenizerFast(tokenizer_file=str(tok_json))
-    special_ids = validate_qna_tokenizer(tok)
+    sp_meta = target / "qna_special_tokens.json"
+    meta_obj: dict[str, Any] = {}
+    if sp_meta.is_file():
+        meta_obj = json.loads(sp_meta.read_text(encoding="utf-8"))
+    tok_ver = str(meta_obj.get("tokenizer_version") or "v1")
+    req_tokens = QNA_V2_SPECIAL_TOKENS if tok_ver == "v2" else None
+    special_ids = validate_qna_tokenizer(tok, required_tokens=req_tokens)
     if len(tok) > 65535:
         raise ValueError(f"Loaded tokenizer vocab_size={len(tok)} exceeds uint16 max (65535).")
     if expected_vocab_size is not None and len(tok) > int(expected_vocab_size):
@@ -1385,9 +1393,7 @@ def _load_saved_tokenizer(load_dir: str | Path, *, expected_vocab_size: int | No
     for st_name, st_id in special_ids.items():
         if not (0 <= int(st_id) < len(tok)):
             raise ValueError(f"Special token {st_name!r} ID {st_id} out of bounds for vocab_size={len(tok)}.")
-    sp_meta = target / "qna_special_tokens.json"
-    if sp_meta.is_file():
-        meta_obj = json.loads(sp_meta.read_text(encoding="utf-8"))
+    if meta_obj:
         for st_name, st_id in (meta_obj.get("special_tokens") or {}).items():
             if not (0 <= int(st_id) < 65536 and int(st_id) < len(tok)):
                 raise ValueError(
@@ -2057,6 +2063,126 @@ def main(argv: list[str] | None = None) -> int:
                 log_stage("PROBE", f"source={sname} {json.dumps(probe_out[sname])}")
             probe_path = out_dir / "domain_probe.json"
             probe_path.write_text(json.dumps(probe_out, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            return 0
+
+        if getattr(args, "train_tokenizer_only", False):
+            tok_version = str(tok_cfg.get("version") or "v2")
+            raw_target = tok_cfg.get("load_from")
+            tok_target = (
+                Path(raw_target).expanduser().resolve()
+                if raw_target
+                else (out_dir / ("tokenizer_superbpe_v2" if tok_version == "v2" else "tokenizer_superbpe")).resolve()
+            )
+            if tok_target.name == "tok_superbpe_1b":
+                raise RuntimeError(
+                    f"Refusing to overwrite protected v1 tokenizer directory: {tok_target}"
+                )
+            train_docs_n = int(tok_cfg["train_docs"])
+            vocab_size = int(tok_cfg["vocab_size"])
+            stage1_ratio = float(tok_cfg["stage1_ratio"])
+            min_freq = int(tok_cfg["min_frequency"])
+            seed = int(run_cfg["seed"])
+
+            active_sources = [s for s in sources_cfg if float(s.get("weight", 0.0)) > 0.0]
+            total_w = sum(float(s["weight"]) for s in active_sources)
+            if total_w <= 0.0:
+                raise ValueError("No enabled sources with positive weight for --train-tokenizer-only.")
+
+            tok_docs: list[str] = []
+            tok_source_counts: dict[str, int] = {}
+            t_sample = time.monotonic()
+            with stage_scope(
+                "TOKENIZER_SAMPLE",
+                f"version={tok_version} target_docs={train_docs_n} target_dir={tok_target}",
+            ):
+                if args.synthetic_smoke:
+                    tok_docs = [
+                        f"Document {i}: Solving x + {i % 97} >= 1234567 for real numbers.\n"
+                        f"def f(x):\n    return x * 2 + {i % 13}\n"
+                        f"The quick brown fox jumps over the lazy dog in 2026 (pi ~ 3.14159)."
+                        for i in range(train_docs_n)
+                    ]
+                    tok_source_counts["synthetic"] = len(tok_docs)
+                else:
+                    remaining = train_docs_n
+                    for idx, spec in enumerate(active_sources):
+                        sname = str(spec["name"])
+                        if idx == len(active_sources) - 1:
+                            quota = remaining
+                        else:
+                            quota = max(1, int(round(train_docs_n * (float(spec["weight"]) / total_w))))
+                            quota = min(quota, remaining)
+                        remaining -= quota
+                        kept = 0
+                        raw_seen = 0
+                        tcol = str(spec.get("text_column") or "text")
+                        for row, _ in _iter_source_rows_with_cursor(
+                            spec,
+                            cursor_state={"file_idx": 0, "row_group": 0, "row_offset": 0, "tokens_emitted": 0},
+                            hf_token=hf_token,
+                            prefetch_root=prefetch_root,
+                            batch_size=min(512, max(64, quota)),
+                        ):
+                            raw_seen += 1
+                            ok, _ = _row_passes_filters(row, spec.get("filters"))
+                            if not ok:
+                                continue
+                            raw_txt = row.get(tcol) if isinstance(row.get(tcol), str) else _pick_text_column(row)
+                            cleaned = _clean_doc_from_config(raw_txt or "", scrubber_cfg, stats=FilterStats())
+                            if cleaned is None:
+                                continue
+                            tok_docs.append(cleaned)
+                            kept += 1
+                            if kept >= quota:
+                                break
+                        tok_source_counts[sname] = kept
+                        log_stage(
+                            "TOKENIZER_SAMPLE",
+                            f"source={sname} kept={kept}/{quota} raw_seen={raw_seen}",
+                        )
+            log_stage(
+                "TOKENIZER_SAMPLE",
+                f"Sampled total_docs={len(tok_docs)} elapsed_s={time.monotonic() - t_sample:.2f} "
+                f"counts={json.dumps(tok_source_counts)}",
+            )
+
+            t_train = time.monotonic()
+            with stage_scope(
+                "TOKENIZER_TRAIN",
+                f"version={tok_version} vocab_size={vocab_size} stage1_ratio={stage1_ratio} out_dir={tok_target}",
+            ):
+                if tok_version == "v2":
+                    trained_tok = build_qna_superbpe_v2_tokenizer(
+                        tok_docs,
+                        vocab_size=vocab_size,
+                        stage1_ratio=stage1_ratio,
+                        min_frequency=min_freq,
+                        seed=seed,
+                        output_dir=tok_target,
+                    )
+                    special_set = set(QNA_V2_SPECIAL_TOKENS)
+                else:
+                    trained_tok = build_qna_superbpe_tokenizer(
+                        tok_docs,
+                        vocab_size=vocab_size,
+                        stage1_ratio=stage1_ratio,
+                        min_frequency=min_freq,
+                        seed=seed,
+                        output_dir=tok_target,
+                    )
+                    special_set = set(QNA_SPECIAL_TOKENS)
+
+            vocab_map = trained_tok.get_vocab()
+            non_special_lens = [len(t) for t in vocab_map if t not in special_set]
+            max_piece_bytes = max(non_special_lens, default=0)
+            special_ids = [int(vocab_map[t]) for t in special_set if t in vocab_map]
+            log_stage(
+                "TOKENIZER",
+                f"TRAIN_ONLY DONE version={tok_version} vocab={len(trained_tok)} "
+                f"special_count={len(special_ids)} max_special_id={max(special_ids, default=-1)} "
+                f"max_piece_bytes={max_piece_bytes} elapsed_s={time.monotonic() - t_train:.2f} "
+                f"out_dir={tok_target}",
+            )
             return 0
 
         if stage in {"tokenizer_sweep", "ablation", "pretrain"}:

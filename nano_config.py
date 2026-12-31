@@ -80,6 +80,7 @@ _ALLOWED_SECTION_KEYS: dict[str, frozenset[str]] = {
     ),
     "tokenizer": frozenset(
         {
+            "version",
             "variants",
             "vocab_size",
             "stage1_ratio",
@@ -427,6 +428,9 @@ def _validate_config(cfg: dict[str, Any]) -> dict[str, Any]:
     if "load_from" in tok and tok["load_from"] is not None:
         if not isinstance(tok["load_from"], str) or not tok["load_from"].strip():
             raise ValueError("tokenizer.load_from must be a non-empty path string or null.")
+    if "version" in tok and tok["version"] is not None:
+        if tok["version"] not in {"v1", "v2"}:
+            raise ValueError(f"Invalid tokenizer.version {tok['version']!r}; expected 'v1' or 'v2'.")
 
     # validation
     val = cfg["validation"]

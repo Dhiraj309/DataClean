@@ -77,14 +77,15 @@ dedup:
   eval_jsonl: null
 
 tokenizer:
+  version: v2
   variants: [superbpe]
   vocab_size: 16384
   stage1_ratio: 0.90
-  train_docs: 100000
+  train_docs: 200000
   min_frequency: 2
-  # Default: reuse the exact finished 1B SuperBPE 0.90 tokenizer downloaded locally from
-  # Dhiraj45/nano-ablation-1b-runs (tok_superbpe_1b/final_model/).
-  load_from: /tmp/tok_superbpe_1b
+  # Default: reuse the same SuperBPE v2 tokenizer trained for Stage 1.
+  # Fallback to finished 1B v1 tokenizer: set version: v1 and load_from: artifacts/tok_superbpe_1b
+  load_from: artifacts/tok_superbpe_v2
 
 validation:
   max_docs: 512
