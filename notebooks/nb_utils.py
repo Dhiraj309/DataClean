@@ -1,8 +1,11 @@
-"""Shared Colab/Kaggle/local helpers for DataClean's numbered stage notebooks.
+"""Shared Colab/Kaggle/local helpers for DataClean's HF-only pipeline notebooks.
 
-Zero hardcoded Hugging Face usernames or secrets. All repo IDs are derived
-dynamically from the authenticated ``HF_TOKEN`` (``whoami()["name"]`` or an
-explicit ``namespace`` override).
+Storage & Resume Policy:
+  - HF-only persistence (zero Google Drive, no reliance on local VM disks).
+  - Ephemeral scratch dirs hold only in-flight shards/files; local copies are
+    deleted only after remote existence + byte-size verification on HF.
+  - All Hugging Face repo IDs are derived dynamically from ``HF_TOKEN``
+    (``whoami()["name"]`` or an explicit ``namespace`` override).
 """
 
 from __future__ import annotations
@@ -49,63 +52,41 @@ def _read_mem_gib() -> tuple[float | None, float | None]:
 def setup_paths_and_report(
     repo_dir: str | Path,
     *,
-    use_google_drive: bool = False,
-    drive_state_dir: str = "/content/drive/MyDrive/DataClean_state",
     min_free_gb: float = 25.0,
 ) -> dict[str, Path | str]:
-    """Configure persistent state & cache dirs for Colab/Kaggle/local and print diagnostics."""
+    """Configure ephemeral HF-only scratch/cache dirs and print disk diagnostics."""
     runtime = detect_runtime()
     repo_path = Path(repo_dir).expanduser().resolve()
 
-    if runtime == "colab" and use_google_drive:
-        from google.colab import drive  # type: ignore[import-not-found]
-
-        drive.mount("/content/drive")
-        state_base = Path(drive_state_dir).expanduser().resolve()
-    elif runtime == "kaggle":
-        state_base = Path("/kaggle/working/DataClean_state").resolve()
-    else:
-        state_base = repo_path
-
-    # Route heavy HF scratch/cache away from Kaggle's limited /kaggle/working quota.
     if runtime == "kaggle":
-        candidates = [Path("/kaggle/temp"), Path("/tmp"), state_base]
+        candidates = [Path("/kaggle/temp"), Path("/tmp"), Path("/kaggle/working")]
         existing = [p for p in candidates if p.exists()]
-        cache_root = max(existing, key=lambda p: shutil.disk_usage(p).free) / "hf_cache"
+        scratch_root = max(existing, key=lambda p: shutil.disk_usage(p).free) / "dataclean_scratch"
     else:
-        cache_root = Path("/tmp/dataclean_hf_cache") if Path("/tmp").exists() else (state_base / "hf_cache")
+        scratch_root = Path("/tmp/dataclean_scratch") if Path("/tmp").exists() else (repo_path / ".scratch")
 
-    artifacts_dir = state_base / "artifacts"
-    state_dir = state_base / "_state"
-    logs_dir = state_base / "logs"
+    artifacts_dir = scratch_root / "artifacts"
+    state_dir = scratch_root / "_state"
+    logs_dir = scratch_root / "logs"
+    cache_root = scratch_root / "hf_cache"
     for d in (artifacts_dir, state_dir, logs_dir, cache_root):
         d.mkdir(parents=True, exist_ok=True)
-
-    # Link repo-local artifacts/_state/logs to persistent storage when external.
-    if state_base != repo_path:
-        for name, target in (("artifacts", artifacts_dir), ("_state", state_dir), ("logs", logs_dir)):
-            link = repo_path / name
-            if link.is_symlink():
-                if link.resolve() != target.resolve():
-                    link.unlink()
-                    link.symlink_to(target)
-            elif not link.exists():
-                link.symlink_to(target)
 
     os.environ.setdefault("HF_HOME", str(cache_root))
     os.environ.setdefault("HF_HUB_CACHE", str(cache_root / "hub"))
     os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
 
     avail_gb, total_gb = _read_mem_gib()
-    print(f"Runtime:   {runtime} | Python {sys.version.split()[0]} ({platform.platform()})")
-    print(f"CPU cores: {os.cpu_count()}")
+    print(f"Runtime:     {runtime} | Python {sys.version.split()[0]} ({platform.platform()})")
+    print(f"Persistence: HF-ONLY (ephemeral local scratch — safe to lose VM at any time)")
+    print(f"CPU cores:   {os.cpu_count()}")
     if avail_gb is not None and total_gb is not None:
-        print(f"RAM:       {avail_gb:.1f} GiB available / {total_gb:.1f} GiB total")
-    print(f"State dir: {state_base}")
-    print(f"HF cache:  {cache_root}")
+        print(f"RAM:         {avail_gb:.1f} GiB available / {total_gb:.1f} GiB total")
+    print(f"Scratch dir: {scratch_root}")
+    print(f"HF cache:    {cache_root}")
 
     seen_mounts: set[str] = set()
-    for label, p in (("state", state_base), ("cache", cache_root), ("/tmp", Path("/tmp"))):
+    for label, p in (("scratch", scratch_root), ("/tmp", Path("/tmp")), ("repo", repo_path)):
         if not p.exists():
             continue
         key = str(p.resolve())
@@ -115,24 +96,49 @@ def setup_paths_and_report(
         usage = shutil.disk_usage(p)
         free_gb = usage.free / (1024**3)
         tot_gb = usage.total / (1024**3)
-        print(f"Disk [{label:<5s}] {str(p):<38s} {free_gb:6.1f} GiB free / {tot_gb:6.1f} GiB total")
+        print(f"Disk [{label:<7s}] {str(p):<38s} {free_gb:6.1f} GiB free / {tot_gb:6.1f} GiB total")
         if free_gb < min_free_gb:
-            print(f"WARNING: Low disk on {p}: {free_gb:.1f} GiB free (< {min_free_gb:.0f} GiB).")
-    if runtime == "kaggle":
-        print(
-            "Kaggle note: /kaggle/working has a tight quota and resets between sessions "
-            "unless committed; HF backup/restore keeps progress safe across resets."
-        )
+            print(
+                f"WARNING: LOW EPHEMERAL SCRATCH DISK on {p}: "
+                f"{free_gb:.1f} GiB free (< {min_free_gb:.0f} GiB)."
+            )
 
     return {
         "runtime": runtime,
         "repo_dir": repo_path,
-        "state_base": state_base,
+        "scratch_root": scratch_root,
         "artifacts_dir": artifacts_dir,
         "state_dir": state_dir,
         "logs_dir": logs_dir,
         "cache_root": cache_root,
     }
+
+
+def cleanup_stale_scratch_shards(scratch_dir: str | Path) -> int:
+    """Remove leftover ``.bin``, ``.bin.zst``, ``.u64.zst``, and ``.tmp`` files in scratch."""
+    root = Path(scratch_dir).expanduser()
+    if not root.exists():
+        return 0
+    removed = 0
+    for pattern in ("*.bin", "*.bin.zst", "*.u64", "*.u64.zst", "*.tmp"):
+        for fpath in root.rglob(pattern):
+            if fpath.is_file():
+                try:
+                    fpath.unlink()
+                    removed += 1
+                except OSError:
+                    pass
+    if removed:
+        print(f"Cleaned {removed} leftover scratch shard/temp file(s) under {root}")
+    return removed
+
+
+def wipe_local_cursor(local_cursor_path: str | Path) -> None:
+    """Delete any stale local cursor so HF's remote cursor is always single source of truth."""
+    p = Path(local_cursor_path).expanduser()
+    if p.exists():
+        p.unlink()
+        print(f"Cleared stale local cursor (HF is single source of truth): {p}")
 
 
 def _is_interactive() -> bool:
@@ -278,6 +284,7 @@ def discover_hf_context(
                 "domain_stats": any(f.endswith("domain_stats.json") for f in files),
                 "filter_stats": any(f.endswith("filter_stats.json") for f in files),
                 "cursors": sorted(f for f in files if f.startswith("_state/") and f.endswith("_cursor.json")),
+                "logs": sorted(f for f in files if f.startswith("logs/") or f.endswith(".log")),
             }
         datasets.append(entry)
 
@@ -315,6 +322,8 @@ def discover_hf_context(
             flags = [k for k in ("tok_v2", "tok_v1", "val_holdout", "manifest", "domain_stats", "filter_stats") if mk.get(k)]
             if mk.get("cursors"):
                 flags.append(f"cursors={len(mk['cursors'])}")
+            if mk.get("logs"):
+                flags.append(f"logs={len(mk['logs'])}")
             print(
                 f"  [ds] {ds['id']:<42s} private={str(ds['private']):<5s} "
                 f"shards={ds['shard_count']:<4d} markers={flags}"
@@ -382,58 +391,36 @@ def count_remote_shards(
     return sum(1 for f in files if f.startswith(pref) and (f.endswith(".bin.zst") or f.endswith(".bin")))
 
 
-def _cursor_progress_key(payload: Mapping[str, Any]) -> tuple[int, int]:
-    next_shard = int(payload.get("next_shard_index", payload.get("next_shard", 0)) or 0)
-    total_toks = int(payload.get("total_tokens", 0) or 0)
-    return (next_shard, total_toks)
-
-
-def restore_cursor_if_newer(
+def inspect_remote_cursor(
     repo_id: str,
     remote_cursor_path: str,
-    local_cursor_path: str | Path,
     token: str,
 ) -> dict[str, Any] | None:
-    """Download remote cursor JSON if local is missing or strictly behind remote."""
+    """Read remote cursor metadata directly from HF (single source of truth)."""
     from huggingface_hub import HfApi, hf_hub_download
     from huggingface_hub.utils import HfHubHTTPError, RepositoryNotFoundError
 
-    local_path = Path(local_cursor_path).expanduser()
-    local_payload: dict[str, Any] | None = None
-    if local_path.is_file():
-        try:
-            local_payload = json.loads(local_path.read_text(encoding="utf-8"))
-        except Exception:
-            local_payload = None
-
     api = HfApi(token=token)
     try:
+        info = api.repo_info(repo_id=repo_id, repo_type="dataset", token=token)
+        last_mod = str(getattr(info, "last_modified", "") or "")[:19]
         files = set(api.list_repo_files(repo_id=repo_id, repo_type="dataset"))
     except (RepositoryNotFoundError, HfHubHTTPError):
-        return local_payload
+        print(f"No remote cursor (repo missing/inaccessible): {repo_id}")
+        return None
     if remote_cursor_path not in files:
-        return local_payload
+        print(f"No remote cursor yet at {repo_id}:{remote_cursor_path}")
+        return None
 
-    cached = hf_hub_download(
-        repo_id=repo_id,
-        filename=remote_cursor_path,
-        repo_type="dataset",
-        token=token,
-    )
-    remote_payload = json.loads(Path(cached).read_text(encoding="utf-8"))
-    if local_payload is None or _cursor_progress_key(remote_payload) > _cursor_progress_key(local_payload):
-        local_path.parent.mkdir(parents=True, exist_ok=True)
-        local_path.write_text(json.dumps(remote_payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        print(
-            f"Restored NEWER cursor from HF {repo_id}:{remote_cursor_path} -> {local_path} "
-            f"(progress={_cursor_progress_key(remote_payload)})"
-        )
-        return remote_payload
+    cached = hf_hub_download(repo_id=repo_id, filename=remote_cursor_path, repo_type="dataset", token=token)
+    payload = json.loads(Path(cached).read_text(encoding="utf-8"))
+    next_shard = int(payload.get("next_shard_index", payload.get("next_shard", 0)) or 0)
+    total_toks = int(payload.get("total_tokens", 0) or 0)
     print(
-        f"Kept local cursor {local_path} "
-        f"(local={_cursor_progress_key(local_payload)} >= remote={_cursor_progress_key(remote_payload)})"
+        f"HF cursor {repo_id}:{remote_cursor_path} | "
+        f"next_shard_index={next_shard} total_tokens={total_toks:,} last_modified={last_mod}"
     )
-    return local_payload
+    return payload
 
 
 def restore_dir_from_hf(
@@ -443,7 +430,7 @@ def restore_dir_from_hf(
     filenames: Sequence[str],
     token: str,
 ) -> bool:
-    """Restore expected files from ``repo_id:<remote_prefix>/<fn>`` if missing locally."""
+    """Pull expected files from ``repo_id:<remote_prefix>/<fn>`` into ephemeral scratch."""
     from huggingface_hub import HfApi, hf_hub_download
     from huggingface_hub.utils import HfHubHTTPError, RepositoryNotFoundError
 
@@ -476,26 +463,34 @@ def restore_dir_from_hf(
             token=token,
         )
         dst.write_bytes(Path(cached).read_bytes())
-        print(f"Restored {rpath} -> {dst} ({dst.stat().st_size:,} bytes)")
+        print(f"Pulled from HF: {repo_id}:{rpath} ({dst.stat().st_size:,} bytes)")
     return True
 
 
-def upload_files_to_hf(
+def push_and_verify_hf(
     repo_id: str,
     token: str,
     entries: Sequence[tuple[str | Path, str]],
     *,
     private: bool = True,
-    commit_message: str = "backup artifacts",
-) -> None:
-    """Commit one or more local files to a HF dataset repo in a single commit."""
+    commit_message: str = "upload artifacts",
+    delete_local_after_verify: bool = False,
+) -> dict[str, int]:
+    """Commit files to HF Hub, verify remote existence + byte sizes, then optionally delete local."""
     from huggingface_hub import CommitOperationAdd, HfApi
+
+    resolved: list[tuple[Path, str, int]] = []
+    for lpath, rpath in entries:
+        lp = Path(lpath).expanduser().resolve()
+        if not lp.is_file():
+            raise FileNotFoundError(f"Cannot upload missing file: {lp}")
+        resolved.append((lp, rpath.lstrip("/"), int(lp.stat().st_size)))
 
     api = HfApi(token=token)
     api.create_repo(repo_id=repo_id, repo_type="dataset", private=private, exist_ok=True, token=token)
     ops = [
-        CommitOperationAdd(path_in_repo=rpath.lstrip("/"), path_or_fileobj=str(Path(lpath).resolve()))
-        for lpath, rpath in entries
+        CommitOperationAdd(path_in_repo=rpath, path_or_fileobj=str(lp))
+        for lp, rpath, _ in resolved
     ]
     api.create_commit(
         repo_id=repo_id,
@@ -504,7 +499,64 @@ def upload_files_to_hf(
         commit_message=commit_message,
         token=token,
     )
-    print(f"Uploaded {len(ops)} file(s) to {repo_id}: {[r for _, r in entries]}")
+
+    remote_paths = [rpath for _, rpath, _ in resolved]
+    infos = api.get_paths_info(repo_id=repo_id, paths=remote_paths, repo_type="dataset", token=token)
+    remote_sizes: dict[str, int] = {
+        str(getattr(item, "path", "")): int(getattr(item, "size", -1))
+        for item in infos
+    }
+    for lp, rpath, expected_size in resolved:
+        got_size = remote_sizes.get(rpath)
+        if got_size is None:
+            raise RuntimeError(f"HF verification FAILED: missing remote file {repo_id}:{rpath}")
+        if got_size != expected_size:
+            raise RuntimeError(
+                f"HF verification FAILED for {repo_id}:{rpath}: "
+                f"remote={got_size} bytes != local={expected_size} bytes"
+            )
+
+    print(f"Verified on HF ({repo_id}): {len(resolved)} file(s) matched exact byte sizes.")
+    if delete_local_after_verify:
+        for lp, _, _ in resolved:
+            if lp.exists():
+                lp.unlink()
+        print(f"Deleted {len(resolved)} verified local scratch file(s).")
+    return {rpath: sz for _, rpath, sz in resolved}
+
+
+def upload_log_and_stats_safe(
+    repo_id: str,
+    token: str,
+    *,
+    log_path: str | Path,
+    extra_files: Sequence[tuple[str | Path, str]] = (),
+    remote_log_path: str | None = None,
+    private: bool = True,
+) -> None:
+    """Best-effort diagnostics upload for ``try ... finally`` blocks."""
+    entries: list[tuple[Path, str]] = []
+    lp = Path(log_path).expanduser()
+    if lp.is_file() and lp.stat().st_size > 0:
+        rlog = remote_log_path or f"logs/{lp.name}"
+        entries.append((lp, rlog))
+    for fp, rpath in extra_files:
+        p = Path(fp).expanduser()
+        if p.is_file() and p.stat().st_size > 0:
+            entries.append((p, rpath))
+    if not entries:
+        return
+    try:
+        push_and_verify_hf(
+            repo_id,
+            token,
+            entries,
+            private=private,
+            commit_message=f"upload diagnostics ({lp.name})",
+            delete_local_after_verify=False,
+        )
+    except Exception as exc:
+        print(f"WARNING: diagnostics upload to {repo_id} failed ({type(exc).__name__}: {exc})")
 
 
 def stream_cmd_with_log(
@@ -543,21 +595,24 @@ def stream_cmd_with_log(
         except KeyboardInterrupt:
             proc.terminate()
             proc.wait(timeout=15)
-            print("\nInterrupted cleanly (KeyboardInterrupt). Re-run this cell to resume from the last committed HF shard.")
+            print("\nInterrupted cleanly (KeyboardInterrupt). Re-run this cell to resume from HF.")
             return 130
         return int(proc.wait())
 
 
 __all__ = [
+    "cleanup_stale_scratch_shards",
     "count_remote_shards",
     "detect_runtime",
     "discover_hf_context",
     "ensure_repo_private",
+    "inspect_remote_cursor",
     "load_gh_token",
     "load_hf_token",
-    "restore_cursor_if_newer",
+    "push_and_verify_hf",
     "restore_dir_from_hf",
     "setup_paths_and_report",
     "stream_cmd_with_log",
-    "upload_files_to_hf",
+    "upload_log_and_stats_safe",
+    "wipe_local_cursor",
 ]

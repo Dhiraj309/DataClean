@@ -6,6 +6,15 @@ Single-pass, resumable streaming dataset curation, filtering, deficit-weighted m
 
 ---
 
+## Storage & Resume Policy (HF-Only — No Local / No Drive)
+
+- **HF-only persistence (no Google Drive, no persistent local storage):** Do not add or re-enable `USE_GOOGLE_DRIVE` or rely on Colab/Kaggle/VM local disks surviving disconnects.
+- **Ephemeral scratch only:** Local disk (`/kaggle/temp`, `/tmp`, working scratch) holds only in-flight shards/files; verify upload on HF (remote path exists + matching byte size) before deleting local scratch copies (`prune_local=True` in `qna_shard_writer.py`; `push_and_verify_hf` in `notebooks/nb_utils.py`).
+- **Few-minute recovery & native resume:** Flush every **`1` shard** (`--set packing.flush_every_shards=1 --set packing.flush_interval_seconds=180`; worst-case loss is at most 1 in-flight shard, ~2–6 min for `100M`-token Stage 1/2 shards). Always push `tokenizer_v2/` and `validation/` artifacts right after sanity checks pass, push `logs/<stage>.log` + stats JSONs in `try ... finally` on exit/interrupt/error, and treat HF's newest `_state/*_cursor.json` as the single source of truth on startup so any fresh VM resumes natively.
+- **Dynamic HF discovery & secrets:** Derive namespace and all repo IDs from `HF_TOKEN` login (`whoami()["name"]`) — never hardcode usernames in notebook code, and never print, log, or commit `HF_TOKEN`, `GH_TOKEN`, or raw `whoami()` dicts.
+
+---
+
 ## Packed Binary Shard Specification (`Dhiraj45/laughlm-135m-shards-v2`)
 
 Shards produced by `smol_stream_pack.py` are hosted at [`Dhiraj45/laughlm-135m-shards-v2`](https://huggingface.co/datasets/Dhiraj45/laughlm-135m-shards-v2):
