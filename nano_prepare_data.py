@@ -979,6 +979,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=0,
         help="Stream N rows per source, report filter pass rate & bytes/token, and exit without packing.",
     )
+    p.add_argument(
+        "--train-tokenizer-only",
+        action="store_true",
+        help="Sample tokenizer.train_docs across configured sources, train & save tokenizer only, and exit without packing or uploading.",
+    )
     return p.parse_args(argv)
 
 

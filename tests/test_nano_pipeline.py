@@ -1111,6 +1111,90 @@ def test_superbpe_v2_config_loader_versions() -> None:
     assert ab["tokenizer"].get("load_from") is None
 
 
+def test_notebooks_cli_flags_and_overrides_match_code() -> None:
+    import re
+    from nano_config import load_nano_config
+
+    parser_args = nano_prepare_data.parse_args(
+        ["--config", "configs/pretrain_20b.yaml", "--train-tokenizer-only", "--domain-probe", "50", "--synthetic-smoke"]
+    )
+    assert parser_args.train_tokenizer_only is True
+    assert parser_args.domain_probe == 50
+
+    nb_to_cfg = {
+        "01_tokenizer_v2_and_probe.ipynb": "configs/pretrain_20b.yaml",
+        "02_stage1_pretrain_17b.ipynb": "configs/pretrain_20b.yaml",
+        "03_stage2_anneal_3b.ipynb": "configs/anneal_3b.yaml",
+        "04_stage3_sft_data.ipynb": "configs/posttrain_general_search.yaml",
+    }
+    valid_flags = {"--config", "--set", "--log-level", "--synthetic-smoke", "--domain-probe", "--train-tokenizer-only"}
+    for nb_name, cfg_path in nb_to_cfg.items():
+        nb_obj = json.loads((Path("notebooks") / nb_name).read_text(encoding="utf-8"))
+        for cell in nb_obj["cells"]:
+            if cell["cell_type"] != "code":
+                continue
+            src = "".join(cell["source"])
+            if 'str(REPO_DIR / "nano_prepare_data.py")' not in src:
+                continue
+            for flag in re.findall(r'"(--[a-z0-9-]+)"', src):
+                assert flag in valid_flags, f"{nb_name} passes unknown flag {flag!r} to nano_prepare_data.py"
+            for key, raw_val in re.findall(r'f?"([a-z0-9_]+\.[a-z0-9_]+)=([^"]*)"', src):
+                sample_val = raw_val if raw_val.isdigit() else (
+                    "1" if "int(" in raw_val or "tokens" in key else (
+                        "null" if raw_val == "null" else (
+                            "v2" if key == "tokenizer.version" else (
+                                "owner/repo" if key == "upload.hf_repo" else "/tmp/sample"
+                            )
+                        )
+                    )
+                )
+                cfg = load_nano_config(cfg_path, overrides=[f"{key}={sample_val}"])
+                if raw_val == "null":
+                    sec, field = key.split(".", 1)
+                    assert cfg[sec][field] is None, f"{key}=null did not parse to None"
+
+
+def test_train_tokenizer_only_synthetic_and_protects_v1(tmp_path: Path) -> None:
+    tok_out = tmp_path / "tok_superbpe_v2"
+    run_out = tmp_path / "run_out"
+    rc = nano_prepare_data.main(
+        [
+            "--config", "configs/pretrain_20b.yaml",
+            "--set", f"run.output_dir={run_out}",
+            "--set", "tokenizer.version=v2",
+            "--set", "tokenizer.vocab_size=640",
+            "--set", "tokenizer.train_docs=80",
+            "--set", f"tokenizer.load_from={tok_out}",
+            "--set", "upload.hf_repo=null",
+            "--synthetic-smoke",
+            "--train-tokenizer-only",
+        ]
+    )
+    assert rc == 0
+    for fn in ("tokenizer.json", "tokenizer_config.json", "qna_special_tokens.json"):
+        assert (tok_out / fn).is_file(), f"Missing {fn}"
+    # Confirm zero shards were written
+    assert not list(run_out.rglob("*.bin"))
+    assert not list(run_out.rglob("*.zst"))
+
+    # Hard guard: refuse to overwrite tok_superbpe_1b
+    protected = tmp_path / "tok_superbpe_1b"
+    with pytest.raises(RuntimeError, match="tok_superbpe_1b"):
+        nano_prepare_data.main(
+            [
+                "--config", "configs/pretrain_20b.yaml",
+                "--set", f"run.output_dir={run_out}",
+                "--set", "tokenizer.version=v2",
+                "--set", "tokenizer.vocab_size=640",
+                "--set", "tokenizer.train_docs=20",
+                "--set", f"tokenizer.load_from={protected}",
+                "--set", "upload.hf_repo=null",
+                "--synthetic-smoke",
+                "--train-tokenizer-only",
+            ]
+        )
+
+
 
 
 
