@@ -1221,6 +1221,51 @@ def test_nb01_cell4_newline_check_logic() -> None:
         exec(snippet, ns_bad)
 
 
+def test_nb01_cell5_streaming_zstd_dl(tmp_path: Path) -> None:
+    """Verify one-shot decompress fails on stream_writer frames while nb01 cell[5] _dl decodes byte-for-byte."""
+    import zstandard as zstd
+
+    nb_obj = json.loads(Path("notebooks/01_tokenizer_v2_and_probe.ipynb").read_text(encoding="utf-8"))
+    cell = nb_obj["cells"][5]
+    assert cell["id"] == "nb01-code-05-val-holdout"
+    src = "".join(cell["source"])
+    assert "stream_reader(fh, read_across_frames=True)" in src
+
+    # Extract _dl body from cell[5] and bind hf_hub_download to local fixture path.
+    import textwrap
+    start = src.rindex("\n", 0, src.index("def _dl(rf: str) -> bytes:")) + 1
+    end = src.index("t1 = _FastTok.from_file", start)
+    dl_src = textwrap.dedent(src[start:end])
+
+    # 1. Stream-compressed frame without frame content size in header
+    p_stream = tmp_path / "val_00000.bin.zst"
+    payload_stream = b"\x01\x00\x02\x00\x03\x00" * 4000
+    with p_stream.open("wb") as fh:
+        with zstd.ZstdCompressor().stream_writer(fh, closefd=False) as writer:
+            writer.write(payload_stream)
+
+    with pytest.raises(zstd.ZstdError):
+        zstd.ZstdDecompressor().decompress(p_stream.read_bytes())
+
+    # 2. Concatenated multi-frame .zst
+    p_concat = tmp_path / "val_00000.documents.u64.zst"
+    payload_concat = b"\x00\x00\x00\x00\x00\x00\x00\x00\x10\x00\x00\x00\x00\x00\x00\x00"
+    cctx = zstd.ZstdCompressor()
+    p_concat.write_bytes(cctx.compress(payload_concat[:8]) + cctx.compress(payload_concat[8:]))
+
+    for rf_path, expected in ((p_stream, payload_stream), (p_concat, payload_concat)):
+        ns = {
+            "Path": Path,
+            "zstd": zstd,
+            "ABLATION_1B_REPO": "owner/repo",
+            "HF_TOKEN": "tok",
+            "hf_hub_download": lambda **_kw: str(rf_path),
+        }
+        exec(dl_src, ns)
+        assert ns["_dl"](rf_path.name) == expected
+
+
+
 
 
 
