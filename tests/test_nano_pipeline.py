@@ -1140,7 +1140,7 @@ def test_notebooks_cli_flags_and_overrides_match_code() -> None:
                 assert flag in valid_flags, f"{nb_name} passes unknown flag {flag!r} to nano_prepare_data.py"
             for key, raw_val in re.findall(r'f?"([a-z0-9_]+\.[a-z0-9_]+)=([^"]*)"', src):
                 sample_val = raw_val if raw_val.isdigit() else (
-                    "1" if "int(" in raw_val or "tokens" in key else (
+                    "1" if "int(" in raw_val or "tokens" in key or key == "tokenizer.train_docs" else (
                         "null" if raw_val == "null" else (
                             "v2" if key == "tokenizer.version" else (
                                 "owner/repo" if key == "upload.hf_repo" else "/tmp/sample"
@@ -1193,6 +1193,33 @@ def test_train_tokenizer_only_synthetic_and_protects_v1(tmp_path: Path) -> None:
                 "--train-tokenizer-only",
             ]
         )
+
+
+def test_nb01_cell4_newline_check_logic() -> None:
+    """Extract cell[4] newline classifier from nb01 and assert ws_only/trailing_nl pass while cross_nl_content fails."""
+    from qna_superbpe import QNA_V2_SPECIAL_TOKENS
+
+    nb_obj = json.loads(Path("notebooks/01_tokenizer_v2_and_probe.ipynb").read_text(encoding="utf-8"))
+    cell = nb_obj["cells"][4]
+    assert cell["id"] == "nb01-code-04-sanity"
+    src = "".join(cell["source"])
+    # Slice the exact newline-check block from cell[4] and run it in isolation.
+    start = src.index('ws_chars = set("')
+    end = src.index("print(f\"  newline check:")
+    snippet = src[start:end]
+
+    # Case 1: valid ws_only ('ĊĊĠĠ') and trailing_nl ('.Ċ') must pass.
+    ns_ok = {"vocab": ["ĊĊĠĠ", ".Ċ", "hello", *QNA_V2_SPECIAL_TOKENS], "special_set": set(QNA_V2_SPECIAL_TOKENS)}
+    exec(snippet, ns_ok)
+    assert ns_ok["ws_only"] == 1
+    assert ns_ok["trailing_nl"] == 1
+    assert ns_ok["cross_nl_content"] == []
+
+    # Case 2: cross-newline content token ('fooĊbar') must fail assertion.
+    ns_bad = {"vocab": ["ĊĊĠĠ", ".Ċ", "fooĊbar"], "special_set": set(QNA_V2_SPECIAL_TOKENS)}
+    with pytest.raises(AssertionError, match="Cross-newline content merge"):
+        exec(snippet, ns_bad)
+
 
 
 
